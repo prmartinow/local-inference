@@ -4,8 +4,7 @@ datalab-to/chandra-ocr-2	datalab-to/chandra-ocr-2	document OCR/layout fallback c
 PaddlePaddle/PaddleOCR-VL-1.6	PaddlePaddle/PaddleOCR-VL-1.6	hard-case document OCR/VLM fallback
 lightonai/LightOnOCR-2-1B	lightonai/LightOnOCR-2-1B	compact visual OCR/layout fallback
 BAAI/bge-m3	BAAI/bge-m3	neural sparse and multilingual retrieval candidate
-# Skipped 2026-06-21: naver/splade-v3 is gated on Hugging Face and requires approval.
-# naver/splade-v3	naver/splade-v3	neural sparse retrieval candidate
+naver/splade-v3	naver/splade-v3	neural sparse retrieval candidate
 colbert-ir/colbertv2.0	colbert-ir/colbertv2.0	late-interaction retrieval baseline
 jinaai/jina-colbert-v2	jinaai/jina-colbert-v2	late-interaction retrieval candidate
 vidore/colqwen2.5-v0.2	vidore/colqwen2.5-v0.2	visual document retrieval candidate

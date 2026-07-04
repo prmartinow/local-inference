@@ -39,8 +39,18 @@ PADDLE_PDX_CACHE_HOME = Path(
 os.environ.setdefault("PADDLEOCR_HOME", str(PADDLEOCR_HOME))
 os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(PADDLE_PDX_CACHE_HOME))
 os.environ.setdefault("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT", "0")
-TEXT_MODEL_DIR = Path(os.environ.get("QWEN_TEXT_EMBEDDING_MODEL_DIR", DATA_ROOT / "models/Qwen3-Embedding-8B"))
-RERANKER_MODEL_DIR = Path(os.environ.get("QWEN_RERANKER_MODEL_DIR", DATA_ROOT / "models/Qwen3-Reranker-8B"))
+TEXT_MODEL_DIR = Path(
+    os.environ.get(
+        "TEXT_EMBEDDING_MODEL_DIR",
+        os.environ.get("QWEN_TEXT_EMBEDDING_MODEL_DIR", DATA_ROOT / "models/Qwen3-Embedding-8B"),
+    )
+)
+RERANKER_MODEL_DIR = Path(
+    os.environ.get(
+        "RERANKER_MODEL_DIR",
+        os.environ.get("QWEN_RERANKER_MODEL_DIR", DATA_ROOT / "models/Qwen3-Reranker-8B"),
+    )
+)
 VL_MODEL_DIR = Path(os.environ.get("QWEN_VL_EMBEDDING_MODEL_DIR", DATA_ROOT / "models/Qwen3-VL-Embedding-8B"))
 # The embedding checkpoint does not provide a trained generation head. Keep the
 # text-generating VLM separate from the SentenceTransformer VL embedding path.
