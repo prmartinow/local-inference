@@ -129,6 +129,6 @@ The default manifest is `config/candidate-models.tsv`, and the default target is
 ```bash
 curl -fsS http://127.0.0.1:18200/healthz | python3 -m json.tool
 curl -fsS http://127.0.0.1:18200/metrics
-python3 -m py_compile src/local_inference/qwen_inference.py
+python3 -m py_compile src/local_inference/inference.py
 bash -n scripts/*.sh
 ```

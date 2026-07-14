@@ -107,6 +107,6 @@ The default candidate manifest is [config/candidate-models.tsv](config/candidate
 ## Development Checks
 
 ```bash
-python3 -m py_compile src/local_inference/qwen_inference.py
+python3 -m py_compile src/local_inference/inference.py
 bash -n scripts/*.sh
 ```

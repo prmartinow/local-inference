@@ -48,7 +48,8 @@ export WEB_OSINT_CPU_TOTAL_THREADS="$detected_total"
 export WEB_OSINT_CPU_RESERVED_THREADS="$reserved"
 export WEB_OSINT_CPU_EFFECTIVE_THREADS="$effective"
 
-clamp_thread_var QWEN_INFERENCE_TORCH_THREADS "${QWEN_INFERENCE_TORCH_THREADS:-$effective}"
+clamp_thread_var INFERENCE_TORCH_THREADS "${INFERENCE_TORCH_THREADS:-${QWEN_INFERENCE_TORCH_THREADS:-$effective}}"
+export QWEN_INFERENCE_TORCH_THREADS="$INFERENCE_TORCH_THREADS"
 clamp_thread_var OMP_NUM_THREADS "${OMP_NUM_THREADS:-$effective}"
 clamp_thread_var MKL_NUM_THREADS "${MKL_NUM_THREADS:-$effective}"
 clamp_thread_var OPENBLAS_NUM_THREADS "${OPENBLAS_NUM_THREADS:-$effective}"
@@ -68,7 +69,7 @@ if [[ "$affinity_enabled" =~ ^(1|true|yes|on)$ ]] && command -v taskset >/dev/nu
   fi
 fi
 
-echo "[local-inference-cpu-guard] total=$LOCAL_INFERENCE_CPU_TOTAL_THREADS reserved=$LOCAL_INFERENCE_CPU_RESERVED_THREADS effective=$LOCAL_INFERENCE_CPU_EFFECTIVE_THREADS affinity=${affinity_range:-none} qwen_torch=$QWEN_INFERENCE_TORCH_THREADS omp=$OMP_NUM_THREADS mkl=$MKL_NUM_THREADS openblas=$OPENBLAS_NUM_THREADS paddle=$PADDLE_NUM_THREADS" >&2
+echo "[local-inference-cpu-guard] total=$LOCAL_INFERENCE_CPU_TOTAL_THREADS reserved=$LOCAL_INFERENCE_CPU_RESERVED_THREADS effective=$LOCAL_INFERENCE_CPU_EFFECTIVE_THREADS affinity=${affinity_range:-none} torch=$INFERENCE_TORCH_THREADS omp=$OMP_NUM_THREADS mkl=$MKL_NUM_THREADS openblas=$OPENBLAS_NUM_THREADS paddle=$PADDLE_NUM_THREADS" >&2
 
 if [[ -n "$affinity_range" ]]; then
   exec taskset -c "$affinity_range" "$@"

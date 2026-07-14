@@ -11,7 +11,7 @@ PORT="${LOCAL_INFERENCE_PORT:-18200}"
 LOG_LEVEL="${LOCAL_INFERENCE_LOG_LEVEL:-info}"
 
 exec "$SCRIPT_DIR/run_with_cpu_thread_guard.sh" \
-  "$VENV/bin/python" -m uvicorn local_inference.qwen_inference:app \
+  "$VENV/bin/python" -m uvicorn local_inference.inference:app \
   --app-dir "$REPO_ROOT/src" \
   --host "$HOST" \
   --port "$PORT" \

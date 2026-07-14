@@ -39,28 +39,6 @@ PADDLE_PDX_CACHE_HOME = Path(
 os.environ.setdefault("PADDLEOCR_HOME", str(PADDLEOCR_HOME))
 os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(PADDLE_PDX_CACHE_HOME))
 os.environ.setdefault("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT", "0")
-TEXT_MODEL_DIR = Path(
-    os.environ.get(
-        "TEXT_EMBEDDING_MODEL_DIR",
-        os.environ.get("QWEN_TEXT_EMBEDDING_MODEL_DIR", DATA_ROOT / "models/Qwen3-Embedding-8B"),
-    )
-)
-RERANKER_MODEL_DIR = Path(
-    os.environ.get(
-        "RERANKER_MODEL_DIR",
-        os.environ.get("QWEN_RERANKER_MODEL_DIR", DATA_ROOT / "models/Qwen3-Reranker-8B"),
-    )
-)
-VL_MODEL_DIR = Path(os.environ.get("QWEN_VL_EMBEDDING_MODEL_DIR", DATA_ROOT / "models/Qwen3-VL-Embedding-8B"))
-# The embedding checkpoint does not provide a trained generation head. Keep the
-# text-generating VLM separate from the SentenceTransformer VL embedding path.
-VL_GENERATIVE_MODEL_DIR = Path(
-    os.environ.get("QWEN_VL_GENERATIVE_MODEL_DIR", DATA_ROOT / "models/Qwen3-VL-8B-Instruct")
-)
-
-DEFAULT_BATCH_SIZE = int(os.environ.get("QWEN_INFERENCE_BATCH_SIZE", "1"))
-DEFAULT_MAX_LENGTH = int(os.environ.get("QWEN_INFERENCE_MAX_LENGTH", "8192"))
-DEVICE = os.environ.get("QWEN_INFERENCE_DEVICE", "cpu")
 
 
 def env_int(name: str, default: int) -> int:
@@ -77,6 +55,89 @@ def env_int_any(names: tuple[str, ...], default: int) -> int:
     return default
 
 
+def env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
+def env_float_any(names: tuple[str, ...], default: float) -> float:
+    for name in names:
+        if name in os.environ:
+            return env_float(name, default)
+    return default
+
+
+def env_str_any(names: tuple[str, ...], default: str) -> str:
+    for name in names:
+        if name in os.environ:
+            return os.environ[name]
+    return default
+
+
+TEXT_MODEL_DIR = Path(
+    env_str_any(
+        ("TEXT_EMBEDDING_MODEL_DIR", "QWEN_TEXT_EMBEDDING_MODEL_DIR"),
+        str(DATA_ROOT / "models/Qwen3-Embedding-8B"),
+    )
+)
+RERANKER_MODEL_DIR = Path(
+    env_str_any(
+        ("RERANKER_MODEL_DIR", "QWEN_RERANKER_MODEL_DIR"),
+        str(DATA_ROOT / "models/Qwen3-Reranker-8B"),
+    )
+)
+VL_MODEL_DIR = Path(
+    env_str_any(
+        ("VL_EMBEDDING_MODEL_DIR", "QWEN_VL_EMBEDDING_MODEL_DIR"),
+        str(DATA_ROOT / "models/Qwen3-VL-Embedding-8B"),
+    )
+)
+# The embedding checkpoint does not provide a trained generation head. Keep the
+# text-generating VLM separate from the SentenceTransformer VL embedding path.
+VL_GENERATIVE_MODEL_DIR = Path(
+    env_str_any(
+        ("VL_GENERATIVE_MODEL_DIR", "QWEN_VL_GENERATIVE_MODEL_DIR"),
+        str(DATA_ROOT / "models/Qwen3-VL-8B-Instruct"),
+    )
+)
+
+DEFAULT_BATCH_SIZE = env_int_any(("INFERENCE_BATCH_SIZE", "QWEN_INFERENCE_BATCH_SIZE"), 1)
+DEFAULT_MAX_LENGTH = env_int_any(("INFERENCE_MAX_LENGTH", "QWEN_INFERENCE_MAX_LENGTH"), 8192)
+DEVICE = env_str_any(("INFERENCE_DEVICE", "QWEN_INFERENCE_DEVICE"), "cpu")
+
+
+def resolve_model_name(model_path: Path, fallback: str) -> str:
+    path = Path(model_path)
+    if path.is_file():
+        return path.stem
+    if path.is_dir():
+        config_json_path = path / "config.json"
+        if config_json_path.is_file():
+            try:
+                import json
+                with open(config_json_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                name = data.get("_name_or_path")
+                if name:
+                    name = Path(name).name
+                    if name:
+                        return name
+            except Exception:
+                pass
+        name = path.name
+        if name:
+            return name
+    return fallback
+
+
+RESOLVED_TEXT_MODEL_NAME = resolve_model_name(TEXT_MODEL_DIR, "text-embedding")
+RESOLVED_RERANKER_MODEL_NAME = resolve_model_name(RERANKER_MODEL_DIR, "reranker")
+RESOLVED_VL_MODEL_NAME = resolve_model_name(VL_MODEL_DIR, "vl-embedding")
+RESOLVED_VL_GENERATIVE_MODEL_NAME = resolve_model_name(VL_GENERATIVE_MODEL_DIR, "vl-generative")
+
+
 def cpu_thread_guard() -> dict[str, int]:
     total = env_int_any(("LOCAL_INFERENCE_CPU_TOTAL_THREADS", "WEB_OSINT_CPU_TOTAL_THREADS"), os.cpu_count() or 1)
     total = max(1, total)
@@ -84,7 +145,7 @@ def cpu_thread_guard() -> dict[str, int]:
     if reserved >= total:
         reserved = total - 1 if total > 1 else 0
     effective = max(1, total - reserved)
-    requested = max(1, env_int("QWEN_INFERENCE_TORCH_THREADS", effective))
+    requested = max(1, env_int_any(("INFERENCE_TORCH_THREADS", "QWEN_INFERENCE_TORCH_THREADS"), effective))
     torch_threads = min(requested, effective)
     return {
         "total_threads": total,
@@ -99,58 +160,52 @@ CPU_THREAD_GUARD = cpu_thread_guard()
 torch.set_num_threads(CPU_THREAD_GUARD["torch_threads"])
 
 
-def env_float(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, str(default)))
-    except ValueError:
-        return default
-
-
-EMBED_CONCURRENCY = env_int("QWEN_EMBED_CONCURRENCY", 1)
-EMBED_QUEUE_LIMIT = env_int("QWEN_EMBED_QUEUE_LIMIT", 64)
-BATCH_EMBED_QUEUE_LIMIT = env_int("QWEN_BATCH_EMBED_QUEUE_LIMIT", 1)
-QUERY_EMBED_QUEUE_LIMIT = env_int("QWEN_QUERY_EMBED_QUEUE_LIMIT", 4)
-RERANK_CONCURRENCY = env_int("QWEN_RERANK_CONCURRENCY", 1)
-RERANK_QUEUE_LIMIT = env_int("QWEN_RERANK_QUEUE_LIMIT", 2)
-VL_CONCURRENCY = env_int("QWEN_VL_CONCURRENCY", 1)
-VL_QUEUE_LIMIT = env_int("QWEN_VL_QUEUE_LIMIT", 16)
+EMBED_CONCURRENCY = env_int_any(("EMBED_CONCURRENCY", "QWEN_EMBED_CONCURRENCY"), 1)
+EMBED_QUEUE_LIMIT = env_int_any(("EMBED_QUEUE_LIMIT", "QWEN_EMBED_QUEUE_LIMIT"), 64)
+BATCH_EMBED_QUEUE_LIMIT = env_int_any(("BATCH_EMBED_QUEUE_LIMIT", "QWEN_BATCH_EMBED_QUEUE_LIMIT"), 1)
+QUERY_EMBED_QUEUE_LIMIT = env_int_any(("QUERY_EMBED_QUEUE_LIMIT", "QWEN_QUERY_EMBED_QUEUE_LIMIT"), 4)
+RERANK_CONCURRENCY = env_int_any(("RERANK_CONCURRENCY", "QWEN_RERANK_CONCURRENCY"), 1)
+RERANK_QUEUE_LIMIT = env_int_any(("RERANK_QUEUE_LIMIT", "QWEN_RERANK_QUEUE_LIMIT"), 2)
+VL_CONCURRENCY = env_int_any(("VL_CONCURRENCY", "QWEN_VL_CONCURRENCY"), 1)
+VL_QUEUE_LIMIT = env_int_any(("VL_QUEUE_LIMIT", "QWEN_VL_QUEUE_LIMIT"), 16)
 # Generative VL route runs on CPU; expect tens of seconds per image+prompt.
 # Single-flight with a small queue and no queue timeout.
-CHAT_CONCURRENCY = env_int("QWEN_CHAT_CONCURRENCY", 1)
-CHAT_QUEUE_LIMIT = env_int("QWEN_CHAT_QUEUE_LIMIT", 4)
+CHAT_CONCURRENCY = env_int_any(("CHAT_CONCURRENCY", "QWEN_CHAT_CONCURRENCY"), 1)
+CHAT_QUEUE_LIMIT = env_int_any(("CHAT_QUEUE_LIMIT", "QWEN_CHAT_QUEUE_LIMIT"), 4)
 # Specialized solvers (reCAPTCHA classifier, OCR, slider gap). Small ONNX models,
 # CPU-fast (~50-300ms), so they can run at higher concurrency than the big
 # transformer routes above. Two dedicated guards so a slow VLM/rerank call never
 # blocks a quick classifier call.
-RECAPTCHA_CONCURRENCY = env_int("QWEN_RECAPTCHA_CONCURRENCY", 2)
-RECAPTCHA_QUEUE_LIMIT = env_int("QWEN_RECAPTCHA_QUEUE_LIMIT", 8)
-RECAPTCHA_QUEUE_TIMEOUT = env_float("QWEN_RECAPTCHA_QUEUE_TIMEOUT_SECONDS", 60)
-OCR_CONCURRENCY = env_int("QWEN_OCR_CONCURRENCY", 2)
-OCR_QUEUE_LIMIT = env_int("QWEN_OCR_QUEUE_LIMIT", 8)
-OCR_QUEUE_TIMEOUT = env_float("QWEN_OCR_QUEUE_TIMEOUT_SECONDS", 60)
-SLIDE_CONCURRENCY = env_int("QWEN_SLIDE_CONCURRENCY", 2)
-SLIDE_QUEUE_LIMIT = env_int("QWEN_SLIDE_QUEUE_LIMIT", 8)
-SLIDE_QUEUE_TIMEOUT = env_float("QWEN_SLIDE_QUEUE_TIMEOUT_SECONDS", 60)
+RECAPTCHA_CONCURRENCY = env_int_any(("RECAPTCHA_CONCURRENCY", "QWEN_RECAPTCHA_CONCURRENCY"), 2)
+RECAPTCHA_QUEUE_LIMIT = env_int_any(("RECAPTCHA_QUEUE_LIMIT", "QWEN_RECAPTCHA_QUEUE_LIMIT"), 8)
+RECAPTCHA_QUEUE_TIMEOUT = env_float_any(("RECAPTCHA_QUEUE_TIMEOUT_SECONDS", "QWEN_RECAPTCHA_QUEUE_TIMEOUT_SECONDS"), 60)
+OCR_CONCURRENCY = env_int_any(("OCR_CONCURRENCY", "QWEN_OCR_CONCURRENCY"), 2)
+OCR_QUEUE_LIMIT = env_int_any(("OCR_QUEUE_LIMIT", "QWEN_OCR_QUEUE_LIMIT"), 8)
+OCR_QUEUE_TIMEOUT = env_float_any(("OCR_QUEUE_TIMEOUT_SECONDS", "QWEN_OCR_QUEUE_TIMEOUT_SECONDS"), 60)
+SLIDE_CONCURRENCY = env_int_any(("SLIDE_CONCURRENCY", "QWEN_SLIDE_CONCURRENCY"), 2)
+SLIDE_QUEUE_LIMIT = env_int_any(("SLIDE_QUEUE_LIMIT", "QWEN_SLIDE_QUEUE_LIMIT"), 8)
+SLIDE_QUEUE_TIMEOUT = env_float_any(("SLIDE_QUEUE_TIMEOUT_SECONDS", "QWEN_SLIDE_QUEUE_TIMEOUT_SECONDS"), 60)
 PADDLEOCR_CONCURRENCY = env_int_any(("LOCAL_INFERENCE_PADDLEOCR_CONCURRENCY", "PADDLEOCR_CONCURRENCY"), 1)
 PADDLEOCR_QUEUE_LIMIT = env_int_any(("LOCAL_INFERENCE_PADDLEOCR_QUEUE_LIMIT", "PADDLEOCR_QUEUE_LIMIT"), 8)
-PADDLEOCR_LANG = os.environ.get("LOCAL_INFERENCE_PADDLEOCR_LANG", os.environ.get("MEDIA_OCR_LANG", "en"))
+PADDLEOCR_LANG = env_str_any(("LOCAL_INFERENCE_PADDLEOCR_LANG", "MEDIA_OCR_LANG"), "en")
 
-EMBED_MAX_INPUT_CHARS = env_int("QWEN_EMBED_MAX_INPUT_CHARS", 12000)
-RERANK_MAX_QUERY_CHARS = env_int("QWEN_RERANK_MAX_QUERY_CHARS", 1500)
-RERANK_MAX_CANDIDATES = env_int("QWEN_RERANK_MAX_CANDIDATES", 5)
-RERANK_MAX_CANDIDATE_CHARS = env_int("QWEN_RERANK_MAX_CANDIDATE_CHARS", 2500)
-RERANK_MAX_TOTAL_CANDIDATE_CHARS = env_int("QWEN_RERANK_MAX_TOTAL_CANDIDATE_CHARS", 12000)
-CHAT_MAX_INPUT_CHARS = env_int("QWEN_CHAT_MAX_INPUT_CHARS", 6000)
-CHAT_MAX_NEW_TOKENS = env_int("QWEN_CHAT_MAX_NEW_TOKENS", 64)
+EMBED_MAX_INPUT_CHARS = env_int_any(("EMBED_MAX_INPUT_CHARS", "QWEN_EMBED_MAX_INPUT_CHARS"), 12000)
+RERANK_MAX_QUERY_CHARS = env_int_any(("RERANK_MAX_QUERY_CHARS", "QWEN_RERANK_MAX_QUERY_CHARS"), 1500)
+RERANK_MAX_CANDIDATES = env_int_any(("RERANK_MAX_CANDIDATES", "QWEN_RERANK_MAX_CANDIDATES"), 5)
+RERANK_MAX_CANDIDATE_CHARS = env_int_any(("RERANK_MAX_CANDIDATE_CHARS", "QWEN_RERANK_MAX_CANDIDATE_CHARS"), 2500)
+RERANK_MAX_TOTAL_CANDIDATE_CHARS = env_int_any(("RERANK_MAX_TOTAL_CANDIDATE_CHARS", "QWEN_RERANK_MAX_TOTAL_CANDIDATE_CHARS"), 12000)
+CHAT_MAX_INPUT_CHARS = env_int_any(("CHAT_MAX_INPUT_CHARS", "QWEN_CHAT_MAX_INPUT_CHARS"), 6000)
+CHAT_MAX_NEW_TOKENS = env_int_any(("CHAT_MAX_NEW_TOKENS", "QWEN_CHAT_MAX_NEW_TOKENS"), 64)
 # Specialized solver model path (YOLOv8n classifier fine-tuned on the 14
 # reCAPTCHA classes; ddddocr ships its own bundled ONNX in the wheel, no dir).
 RECAPTCHA_MODEL_PATH = Path(
-    os.environ.get(
-        "QWEN_RECAPTCHA_MODEL_PATH",
-        DATA_ROOT / "models/recaptcha-yolov8n/recaptcha_classification_57k.onnx",
+    env_str_any(
+        ("RECAPTCHA_MODEL_PATH", "QWEN_RECAPTCHA_MODEL_PATH"),
+        str(DATA_ROOT / "models/recaptcha-yolov8n/recaptcha_classification_57k.onnx"),
     )
 )
-RECAPTCHA_CONFIDENCE_THRESHOLD = env_float("QWEN_RECAPTCHA_CONFIDENCE_THRESHOLD", 0.40)
+RECAPTCHA_CONFIDENCE_THRESHOLD = env_float_any(("RECAPTCHA_CONFIDENCE_THRESHOLD", "QWEN_RECAPTCHA_CONFIDENCE_THRESHOLD"), 0.40)
+RESOLVED_RECAPTCHA_MODEL_NAME = resolve_model_name(RECAPTCHA_MODEL_PATH, "recaptcha-yolov8n-57k")
 
 
 class EmbeddingRequest(BaseModel):
@@ -260,7 +315,7 @@ class InferenceMetrics:
 
     def prometheus(self, guards: dict[str, "Guardrail"]) -> str:
         lines = [
-            "# HELP local_inference_requests_total Qwen inference requests by operation and status.",
+            "# HELP local_inference_requests_total Inference requests by operation and status.",
             "# TYPE local_inference_requests_total counter",
         ]
         with self._lock:
@@ -273,7 +328,7 @@ class InferenceMetrics:
                 lines.append(f"{name}_max{label_text} {values['max']}")
         lines.extend(
             [
-                "# HELP local_inference_guardrail_active Active requests inside each Qwen guardrail.",
+                "# HELP local_inference_guardrail_active Active requests inside each guardrail.",
                 "# TYPE local_inference_guardrail_active gauge",
             ]
         )
@@ -367,11 +422,11 @@ class ModelRegistry:
     def loaded(self) -> dict[str, Any]:
         with self._lock:
             return {
-                name: {
+                item.name: {
                     "loaded_at": item.loaded_at,
                     "loaded_for_seconds": round(time.time() - item.loaded_at, 2),
                 }
-                for name, item in self._models.items()
+                for item in self._models.values()
             }
 
     def get_sentence_transformer(self, name: str, path: Path):
@@ -393,7 +448,8 @@ class ModelRegistry:
             )
             if hasattr(model, "max_seq_length"):
                 model.max_seq_length = DEFAULT_MAX_LENGTH
-            self._models[name] = LoadedModel(name=name, loaded_at=time.time(), model=model)
+            resolved_name = RESOLVED_VL_MODEL_NAME if name == "vl" else RESOLVED_TEXT_MODEL_NAME
+            self._models[name] = LoadedModel(name=resolved_name, loaded_at=time.time(), model=model)
             return model
 
     def get_cross_encoder(self):
@@ -414,7 +470,7 @@ class ModelRegistry:
                 trust_remote_code=True,
                 max_length=DEFAULT_MAX_LENGTH,
             )
-            self._models["reranker"] = LoadedModel(name="reranker", loaded_at=time.time(), model=model)
+            self._models["reranker"] = LoadedModel(name=RESOLVED_RERANKER_MODEL_NAME, loaded_at=time.time(), model=model)
             return model
 
     def get_vl_generative(self):
@@ -440,7 +496,7 @@ class ModelRegistry:
                 trust_remote_code=True,
             )
             self._models["vl_generative"] = LoadedModel(
-                name="vl_generative",
+                name=RESOLVED_VL_GENERATIVE_MODEL_NAME,
                 loaded_at=time.time(),
                 model=(model, processor),
             )
@@ -459,7 +515,7 @@ class ModelRegistry:
 
             model = YOLO(str(RECAPTCHA_MODEL_PATH), task="classify")
             self._models["recaptcha_classifier"] = LoadedModel(
-                name="recaptcha_classifier",
+                name=RESOLVED_RECAPTCHA_MODEL_NAME,
                 loaded_at=time.time(),
                 model=model,
             )
@@ -645,10 +701,23 @@ def validate_rerank_request(request: RerankRequest) -> None:
 
 def _embedding_model(model_name: str):
     normalized = model_name.lower().replace("_", "-")
-    if normalized in {"text", "qwen3-embedding-8b", "qwen/qwen3-embedding-8b"}:
-        return registry.get_sentence_transformer("text", TEXT_MODEL_DIR), "Qwen3-Embedding-8B"
-    if normalized in {"vl", "vl-image", "qwen3-vl-embedding-8b", "qwen/qwen3-vl-embedding-8b"}:
-        return registry.get_sentence_transformer("vl", VL_MODEL_DIR), "Qwen3-VL-Embedding-8B"
+    if normalized in {
+        "text",
+        "qwen3-embedding-8b",
+        "qwen/qwen3-embedding-8b",
+        "text-embedding",
+        RESOLVED_TEXT_MODEL_NAME.lower().replace("_", "-"),
+    }:
+        return registry.get_sentence_transformer("text", TEXT_MODEL_DIR), RESOLVED_TEXT_MODEL_NAME
+    if normalized in {
+        "vl",
+        "vl-image",
+        "qwen3-vl-embedding-8b",
+        "qwen/qwen3-vl-embedding-8b",
+        "vl-embedding",
+        RESOLVED_VL_MODEL_NAME.lower().replace("_", "-"),
+    }:
+        return registry.get_sentence_transformer("vl", VL_MODEL_DIR), RESOLVED_VL_MODEL_NAME
     raise HTTPException(status_code=400, detail=f"unknown embedding model selector: {model_name}")
 
 
@@ -835,29 +904,29 @@ def healthz() -> dict[str, Any]:
 def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
     warmed = []
     for name in request.models:
-        selector = name.lower()
-        if selector in {"text", "embedding"}:
+        selector = name.lower().replace("_", "-")
+        if selector in {"text", "embedding", "text-embedding", RESOLVED_TEXT_MODEL_NAME.lower().replace("_", "-")}:
             def do_text():
                 model = registry.get_sentence_transformer("text", TEXT_MODEL_DIR)
                 model.encode(["local inference warmup"], batch_size=1, normalize_embeddings=True)
 
-            run_with_guard("embed", "Qwen3-Embedding-8B", caller_from(http_request), 16, 1, 0, do_text)
+            run_with_guard("embed", RESOLVED_TEXT_MODEL_NAME, caller_from(http_request), 16, 1, 0, do_text)
             warmed.append("text")
-        elif selector in {"reranker", "rank"}:
+        elif selector in {"reranker", "rank", "rerank", RESOLVED_RERANKER_MODEL_NAME.lower().replace("_", "-")}:
             def do_rerank():
                 model = registry.get_cross_encoder()
                 model.predict([("local inference query", "local inference document")])
 
-            run_with_guard("rerank", "Qwen3-Reranker-8B", caller_from(http_request), 33, 1, 1, do_rerank)
+            run_with_guard("rerank", RESOLVED_RERANKER_MODEL_NAME, caller_from(http_request), 33, 1, 1, do_rerank)
             warmed.append("reranker")
-        elif selector in {"vl", "vl-image"}:
+        elif selector in {"vl", "vl-image", "vl-embedding", RESOLVED_VL_MODEL_NAME.lower().replace("_", "-")}:
             def do_vl():
                 model = registry.get_sentence_transformer("vl", VL_MODEL_DIR)
                 model.encode(["local inference visual warmup"], batch_size=1, normalize_embeddings=True)
 
-            run_with_guard("vl", "Qwen3-VL-Embedding-8B", caller_from(http_request), 24, 1, 0, do_vl)
+            run_with_guard("vl", RESOLVED_VL_MODEL_NAME, caller_from(http_request), 24, 1, 0, do_vl)
             warmed.append("vl")
-        elif selector in {"chat", "vl-generative", "vl-generate"}:
+        elif selector in {"chat", "vl-generative", "vl-generate", RESOLVED_VL_GENERATIVE_MODEL_NAME.lower().replace("_", "-")}:
             def do_chat():
                 model, processor = registry.get_vl_generative()
                 # Tiny text-only generation to load weights + processor without
@@ -872,9 +941,9 @@ def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
                     out = model.generate(**inputs, max_new_tokens=4, do_sample=False)
                 processor.batch_decode(out, skip_special_tokens=True)
 
-            run_with_guard("chat", "Qwen3-VL-Generative", caller_from(http_request), 48, 1, 0, do_chat)
+            run_with_guard("chat", RESOLVED_VL_GENERATIVE_MODEL_NAME, caller_from(http_request), 48, 1, 0, do_chat)
             warmed.append("chat")
-        elif selector in {"recaptcha", "recaptcha-classifier", "yolo"}:
+        elif selector in {"recaptcha", "recaptcha-classifier", "yolo", RESOLVED_RECAPTCHA_MODEL_NAME.lower().replace("_", "-")}:
             def do_recaptcha():
                 model = registry.get_recaptcha_classifier()
                 # Probe on a 1x1 transparent PNG generated in-memory so warmup
@@ -885,7 +954,7 @@ def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
                 Image.new("RGB", (64, 64), "gray").save(probe)
                 model(probe, verbose=False)
 
-            run_with_guard("recaptcha", "recaptcha-yolov8n-57k", caller_from(http_request), 8, 1, 0, do_recaptcha)
+            run_with_guard("recaptcha", RESOLVED_RECAPTCHA_MODEL_NAME, caller_from(http_request), 8, 1, 0, do_recaptcha)
             warmed.append("recaptcha")
         elif selector in {"ocr", "ddddocr"}:
             def do_ocr():
@@ -944,7 +1013,7 @@ def embed(request: EmbeddingRequest, http_request: Request) -> dict[str, Any]:
     validate_embedding_inputs(request.inputs)
     model, served_name = _embedding_model(request.model)
     batch_size = request.batch_size or DEFAULT_BATCH_SIZE
-    operation = "vl" if served_name == "Qwen3-VL-Embedding-8B" else "embed"
+    operation = "vl" if served_name in {RESOLVED_VL_MODEL_NAME, "Qwen3-VL-Embedding-8B"} else "embed"
     if request.prompt or request.prompt_name:
         operation = "vl" if operation == "vl" else "query_embed"
     elif operation == "embed" and is_batch_embedding_request(http_request):
@@ -1077,7 +1146,7 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
         completion_tokens = int(new_tokens.shape[0])
         return {
             "object": "chat.completion",
-            "model": "Qwen3-VL-Generative",
+            "model": RESOLVED_VL_GENERATIVE_MODEL_NAME,
             "elapsed_ms": elapsed_ms,
             "choices": [
                 {
@@ -1096,7 +1165,7 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
     caller = caller_from(http_request)
     return run_with_guard(
         "chat",
-        "Qwen3-VL-Generative",
+        RESOLVED_VL_GENERATIVE_MODEL_NAME,
         caller,
         messages_text,
         1,
@@ -1145,7 +1214,7 @@ def classify_recaptcha(request: ClassifyRecaptchaRequest, http_request: Request)
             )
         elapsed_ms = round((time.time() - started) * 1000, 2)
         return {
-            "model": "recaptcha-yolov8n-57k",
+            "model": RESOLVED_RECAPTCHA_MODEL_NAME,
             "target": target,
             "confidence_threshold": threshold,
             "elapsed_ms": elapsed_ms,
@@ -1156,7 +1225,7 @@ def classify_recaptcha(request: ClassifyRecaptchaRequest, http_request: Request)
     caller = caller_from(http_request)
     return run_with_guard(
         "recaptcha",
-        "recaptcha-yolov8n-57k",
+        RESOLVED_RECAPTCHA_MODEL_NAME,
         caller,
         len(request.image_paths) * 32,
         len(request.image_paths),
@@ -1270,7 +1339,7 @@ def rerank(request: RerankRequest, http_request: Request) -> dict[str, Any]:
     try:
         validate_rerank_request(request)
     except HTTPException as exc:
-        labels = {"operation": "rerank", "model": "Qwen3-Reranker-8B", "caller": caller}
+        labels = {"operation": "rerank", "model": RESOLVED_RERANKER_MODEL_NAME, "caller": caller}
         metrics.inc("local_inference_requests_total", {**labels, "status": str(exc.status_code)})
         metrics.observe("local_inference_request_duration_seconds", 0.0, labels)
         metrics.observe("local_inference_input_chars", input_chars, labels)
@@ -1296,11 +1365,11 @@ def rerank(request: RerankRequest, http_request: Request) -> dict[str, Any]:
             key=lambda item: item["score"],
             reverse=True,
         )
-        return {"model": "Qwen3-Reranker-8B", "elapsed_ms": elapsed_ms, "results": ranked}
+        return {"model": RESOLVED_RERANKER_MODEL_NAME, "elapsed_ms": elapsed_ms, "results": ranked}
 
     return run_with_guard(
         "rerank",
-        "Qwen3-Reranker-8B",
+        RESOLVED_RERANKER_MODEL_NAME,
         caller,
         input_chars,
         len(request.documents),
