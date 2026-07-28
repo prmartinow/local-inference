@@ -108,6 +108,11 @@ The progress log reports service state, elapsed time, active model, transfer rat
 
 ## Candidate Model Downloads
 
+The research-backed CPU embedding and reranker inventory is maintained in
+[`docs/MODEL_CANDIDATES.md`](MODEL_CANDIDATES.md). It is documentation only:
+candidate entries are not downloaded until they are explicitly added to the
+candidate manifest and an evaluation is scheduled.
+
 Application repos should not own model download scripts or manifests. Candidate
 and evaluation model downloads are managed by local-inference as separate
 optional units:
