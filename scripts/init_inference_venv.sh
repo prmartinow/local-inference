@@ -15,21 +15,30 @@ export PADDLEOCR_HOME
 export PADDLE_PDX_CACHE_HOME="$PADDLEX_CACHE_HOME"
 export PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT="${PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT:-0}"
 
-if [[ ! -x "$VENV/bin/python" ]]; then
-  echo "[$(date -Is)] creating local inference venv: $VENV"
-  python3 -m venv "$VENV"
+UV_BIN="${UV_BIN:-$(command -v uv || echo "$HOME/.local/bin/uv")}"
+
+if [[ ! -x "$VENV/bin/python" ]] || ! "$VENV/bin/python" -c "import sys; assert sys.version_info[:2] == (3, 12)" >/dev/null 2>&1; then
+  echo "[$(date -Is)] creating local inference Python 3.12 venv: $VENV"
+  rm -rf "$VENV"
+  "$UV_BIN" venv --python 3.12 "$VENV"
 fi
 
-echo "[$(date -Is)] upgrading pip"
-"$VENV/bin/python" -m pip install -U pip setuptools wheel
-
-echo "[$(date -Is)] installing CPU PyTorch runtime on data disk"
-"$VENV/bin/python" -m pip install \
-  --index-url https://download.pytorch.org/whl/cpu \
-  "torch==2.8.0" "torchvision==0.23.0"
-
-echo "[$(date -Is)] installing local inference dependencies from $REQUIREMENTS_FILE"
-"$VENV/bin/python" -m pip install -r "$REQUIREMENTS_FILE"
+if [[ -x "$UV_BIN" ]]; then
+  echo "[$(date -Is)] installing CPU PyTorch runtime and dependencies via uv"
+  "$UV_BIN" pip install --python "$VENV" \
+    --index-url https://download.pytorch.org/whl/cpu \
+    "torch==2.8.0" "torchvision==0.23.0"
+  "$UV_BIN" pip install --python "$VENV" -r "$REQUIREMENTS_FILE"
+else
+  echo "[$(date -Is)] upgrading pip"
+  "$VENV/bin/python" -m pip install -U pip setuptools wheel
+  echo "[$(date -Is)] installing CPU PyTorch runtime on data disk"
+  "$VENV/bin/python" -m pip install \
+    --index-url https://download.pytorch.org/whl/cpu \
+    "torch==2.8.0" "torchvision==0.23.0"
+  echo "[$(date -Is)] installing local inference dependencies from $REQUIREMENTS_FILE"
+  "$VENV/bin/python" -m pip install -r "$REQUIREMENTS_FILE"
+fi
 
 echo "[$(date -Is)] local inference venv ready"
 "$VENV/bin/python" - <<'PY'
