@@ -46,4 +46,14 @@ import importlib.metadata as md
 
 for package in ["torch", "transformers", "sentence-transformers", "fastapi", "uvicorn", "paddlepaddle", "paddlex", "paddleocr", "llama-cpp-python", "json-repair"]:
     print(f"{package}={md.version(package)}")
+
+import llama_cpp
+import json_repair
+import paddleocr
+import sentence_transformers
+import torch
+
+assert torch.__version__
+assert llama_cpp.__file__
+assert json_repair.__file__
 PY

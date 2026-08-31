@@ -494,7 +494,7 @@ class ModelRegistry:
         use_8b = "8b" in req_str.lower() or "8B" in req_str
         key = "vl_generative_8b" if use_8b else "vl_generative_4b"
         model_dir = VL_GENERATIVE_8B_MODEL_DIR if use_8b else VL_GENERATIVE_4B_MODEL_DIR
-        model_name = "Qwen3-VL-8B-Instruct" if use_8b else "Qwen3-VL-4B-Instruct-GGUF"
+        model_name = "Qwen3-VL-8B-Instruct" if use_8b else RESOLVED_VL_GENERATIVE_MODEL_NAME
 
         with self._lock:
             item = self._models.get(key)
@@ -1165,6 +1165,11 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
 
         model, processor = registry.get_vl_generative(requested_model=request.model)
         if processor is None:
+            if image_path and getattr(model, "chat_handler", None) is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Active GGUF model does not have vision projector (mmproj) weights loaded to process images",
+                )
             started = time.time()
             if image_path:
                 import base64
