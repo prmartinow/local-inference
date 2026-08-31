@@ -10,6 +10,7 @@ WorkingDirectory=%h/dev/prmartinow/local-inference
 Environment=LOCAL_INFERENCE_DATA_ROOT=%h/.local/share/local-inference
 Environment=LOCAL_INFERENCE_VENV=%h/.local/share/local-inference/.venv-local-inference
 Environment=LOCAL_INFERENCE_CPU_RESERVED_THREADS=2
+Environment=LOCAL_INFERENCE_GGUF_THREADS=16
 Environment=TEXT_EMBEDDING_MODEL_DIR=%h/.local/share/local-inference/models/Qwen3-Embedding-8B
 Environment=RERANKER_MODEL_DIR=%h/.local/share/local-inference/models/Qwen3-Reranker-8B
 Environment=QWEN_VL_EMBEDDING_MODEL_DIR=%h/.local/share/local-inference/models/Qwen3-VL-Embedding-8B

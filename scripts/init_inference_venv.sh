@@ -44,6 +44,6 @@ echo "[$(date -Is)] local inference venv ready"
 "$VENV/bin/python" - <<'PY'
 import importlib.metadata as md
 
-for package in ["torch", "transformers", "sentence-transformers", "fastapi", "uvicorn", "paddlepaddle", "paddlex", "paddleocr"]:
+for package in ["torch", "transformers", "sentence-transformers", "fastapi", "uvicorn", "paddlepaddle", "paddlex", "paddleocr", "llama-cpp-python", "json-repair"]:
     print(f"{package}={md.version(package)}")
 PY

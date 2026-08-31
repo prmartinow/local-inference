@@ -96,10 +96,18 @@ VL_MODEL_DIR = Path(
 )
 # The embedding checkpoint does not provide a trained generation head. Keep the
 # text-generating VLM separate from the SentenceTransformer VL embedding path.
+VL_GENERATIVE_8B_MODEL_DIR = DATA_ROOT / "models/Qwen3-VL-8B-Instruct"
+VL_GENERATIVE_4B_MODEL_DIR = DATA_ROOT / "models/Qwen3-VL-4B-Instruct-GGUF"
 VL_GENERATIVE_MODEL_DIR = Path(
     env_str_any(
         ("VL_GENERATIVE_MODEL_DIR", "QWEN_VL_GENERATIVE_MODEL_DIR"),
-        str(DATA_ROOT / "models/Qwen3-VL-8B-Instruct"),
+        str(VL_GENERATIVE_4B_MODEL_DIR),
+    )
+)
+BGE_M3_MODEL_DIR = Path(
+    env_str_any(
+        ("BGE_M3_MODEL_DIR", "BAAI_BGE_M3_MODEL_DIR"),
+        str(DATA_ROOT / "models/BAAI/bge-m3"),
     )
 )
 
@@ -237,11 +245,12 @@ class WarmupRequest(BaseModel):
 class ChatCompletionRequest(BaseModel):
     # OpenAI-shaped request. `image_path` is a server-side file path read by the
     # server (same-host convention used by the existing /embed VL path), not base64.
-    model: str = "vl"
+    model: str | None = None
     messages: list[dict[str, Any]]
     image_path: str | None = None
     max_tokens: int | None = None
     temperature: float | None = None
+    response_format: Any | None = None
 
 
 class ClassifyRecaptchaRequest(BaseModel):
@@ -448,7 +457,12 @@ class ModelRegistry:
             )
             if hasattr(model, "max_seq_length"):
                 model.max_seq_length = DEFAULT_MAX_LENGTH
-            resolved_name = RESOLVED_VL_MODEL_NAME if name == "vl" else RESOLVED_TEXT_MODEL_NAME
+            if name == "vl":
+                resolved_name = RESOLVED_VL_MODEL_NAME
+            elif name == "bge-m3":
+                resolved_name = "BAAI/bge-m3"
+            else:
+                resolved_name = RESOLVED_TEXT_MODEL_NAME
             self._models[name] = LoadedModel(name=resolved_name, loaded_at=time.time(), model=model)
             return model
 
@@ -473,30 +487,60 @@ class ModelRegistry:
             self._models["reranker"] = LoadedModel(name=RESOLVED_RERANKER_MODEL_NAME, loaded_at=time.time(), model=model)
             return model
 
-    def get_vl_generative(self):
-        # Returns (model, processor). Stored together under one LoadedModel entry.
+    def get_vl_generative(self, requested_model: str | None = None):
+        # Returns (model, processor). Stored together under LoadedModel entry.
+        # If model is GGUF, processor will be None and model will be a llama_cpp.Llama instance.
+        req_str = str(requested_model or "")
+        use_8b = "8b" in req_str.lower() or "8B" in req_str
+        key = "vl_generative_8b" if use_8b else "vl_generative_4b"
+        model_dir = VL_GENERATIVE_8B_MODEL_DIR if use_8b else VL_GENERATIVE_4B_MODEL_DIR
+        model_name = "Qwen3-VL-8B-Instruct" if use_8b else "Qwen3-VL-4B-Instruct-GGUF"
+
         with self._lock:
-            item = self._models.get("vl_generative")
+            item = self._models.get(key)
             if item is not None:
                 model, processor = item.model
                 return model, processor
-            if not VL_GENERATIVE_MODEL_DIR.exists():
-                raise RuntimeError(f"model path does not exist: {VL_GENERATIVE_MODEL_DIR}")
+            if not model_dir.exists():
+                model_dir = VL_GENERATIVE_MODEL_DIR
+
+            gguf_files = list(model_dir.glob("*.gguf"))
+            if gguf_files:
+                from llama_cpp import Llama
+                model_file = next((f for f in gguf_files if not f.name.startswith("mmproj")), gguf_files[0])
+                mmproj_file = next((f for f in gguf_files if f.name.startswith("mmproj")), None)
+                n_threads_val = env_int_any(
+                    ("LOCAL_INFERENCE_GGUF_THREADS", "QWEN_INFERENCE_GGUF_THREADS"),
+                    16
+                )
+                llm = Llama(
+                    model_path=str(model_file),
+                    mmproj=str(mmproj_file) if mmproj_file else None,
+                    n_ctx=8192,
+                    n_threads=n_threads_val,
+                    verbose=False,
+                )
+                self._models[key] = LoadedModel(
+                    name=model_name,
+                    loaded_at=time.time(),
+                    model=(llm, None),
+                )
+                return llm, None
 
             from transformers import AutoModelForImageTextToText, AutoProcessor
 
             model = AutoModelForImageTextToText.from_pretrained(
-                str(VL_GENERATIVE_MODEL_DIR),
+                str(model_dir),
                 device_map=DEVICE,
                 torch_dtype=torch.bfloat16,
                 trust_remote_code=True,
             )
             processor = AutoProcessor.from_pretrained(
-                str(VL_GENERATIVE_MODEL_DIR),
+                str(model_dir),
                 trust_remote_code=True,
             )
-            self._models["vl_generative"] = LoadedModel(
-                name=RESOLVED_VL_GENERATIVE_MODEL_NAME,
+            self._models[key] = LoadedModel(
+                name=model_name,
                 loaded_at=time.time(),
                 model=(model, processor),
             )
@@ -718,6 +762,13 @@ def _embedding_model(model_name: str):
         RESOLVED_VL_MODEL_NAME.lower().replace("_", "-"),
     }:
         return registry.get_sentence_transformer("vl", VL_MODEL_DIR), RESOLVED_VL_MODEL_NAME
+    if normalized in {
+        "bge-m3",
+        "bge_m3",
+        "baai/bge-m3",
+        "baai-bge-m3",
+    }:
+        return registry.get_sentence_transformer("bge-m3", BGE_M3_MODEL_DIR), "BAAI/bge-m3"
     raise HTTPException(status_code=400, detail=f"unknown embedding model selector: {model_name}")
 
 
@@ -877,6 +928,7 @@ def healthz() -> dict[str, Any]:
         "cpu_thread_guard": CPU_THREAD_GUARD,
         "model_paths": {
             "text": str(TEXT_MODEL_DIR),
+            "bge_m3": str(BGE_M3_MODEL_DIR),
             "reranker": str(RERANKER_MODEL_DIR),
             "vl": str(VL_MODEL_DIR),
             "vl_generative": str(VL_GENERATIVE_MODEL_DIR),
@@ -886,6 +938,7 @@ def healthz() -> dict[str, Any]:
         },
         "model_path_exists": {
             "text": TEXT_MODEL_DIR.exists(),
+            "bge_m3": BGE_M3_MODEL_DIR.exists(),
             "reranker": RERANKER_MODEL_DIR.exists(),
             "vl": VL_MODEL_DIR.exists(),
             "vl_generative": VL_GENERATIVE_MODEL_DIR.exists(),
@@ -926,9 +979,19 @@ def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
 
             run_with_guard("vl", RESOLVED_VL_MODEL_NAME, caller_from(http_request), 24, 1, 0, do_vl)
             warmed.append("vl")
+        elif selector in {"bge-m3", "bge_m3", "baai-bge-m3"}:
+            def do_bge_m3():
+                model = registry.get_sentence_transformer("bge-m3", BGE_M3_MODEL_DIR)
+                model.encode(["local inference warmup"], batch_size=1, normalize_embeddings=True)
+
+            run_with_guard("embed", "BAAI/bge-m3", caller_from(http_request), 16, 1, 0, do_bge_m3)
+            warmed.append("bge-m3")
         elif selector in {"chat", "vl-generative", "vl-generate", RESOLVED_VL_GENERATIVE_MODEL_NAME.lower().replace("_", "-")}:
             def do_chat():
                 model, processor = registry.get_vl_generative()
+                if processor is None:
+                    model.create_chat_completion(messages=[{"role": "user", "content": "Reply with OK"}], max_tokens=4)
+                    return
                 # Tiny text-only generation to load weights + processor without
                 # requiring an image file during warmup.
                 prompt = processor.apply_chat_template(
@@ -1100,7 +1163,63 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
     def run_generate() -> dict[str, Any]:
         from PIL import Image
 
-        model, processor = registry.get_vl_generative()
+        model, processor = registry.get_vl_generative(requested_model=request.model)
+        if processor is None:
+            started = time.time()
+            if image_path:
+                import base64
+                with open(image_path, "rb") as f:
+                    b64_img = base64.b64encode(f.read()).decode("utf-8")
+                messages = []
+                for msg in request.messages:
+                    if msg.get("role") == "user":
+                        content_list = []
+                        if isinstance(msg.get("content"), str):
+                            content_list.append({"type": "text", "text": msg["content"]})
+                        content_list.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_img}"}})
+                        messages.append({"role": "user", "content": content_list})
+                    else:
+                        messages.append(msg)
+            else:
+                messages = request.messages
+
+            llama_kwargs: dict[str, Any] = {
+                "messages": messages,
+                "max_tokens": max_new_tokens,
+                "temperature": float(request.temperature) if request.temperature is not None else 0.0,
+            }
+            if request.response_format:
+                llama_kwargs["response_format"] = request.response_format
+            elif any("json" in str(m.get("content", "")).lower() for m in request.messages):
+                llama_kwargs["response_format"] = {"type": "json_object"}
+
+            res = model.create_chat_completion(**llama_kwargs)
+            elapsed_ms = round((time.time() - started) * 1000, 2)
+            choice = res["choices"][0]
+            usage = res.get("usage", {})
+            content_str = choice["message"]["content"] or ""
+            if "json" in str(request.messages).lower() or request.response_format:
+                from json_repair import repair_json
+                content_str = repair_json(content_str)
+
+            return {
+                "object": "chat.completion",
+                "model": RESOLVED_VL_GENERATIVE_MODEL_NAME,
+                "elapsed_ms": elapsed_ms,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content_str},
+                        "finish_reason": choice.get("finish_reason", "stop"),
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": usage.get("prompt_tokens", 0),
+                    "completion_tokens": usage.get("completion_tokens", 0),
+                    "total_tokens": usage.get("total_tokens", 0),
+                },
+            }
+
         content = []
         if image_path:
             content.append({"type": "image", "image": Image.open(image_path)})
