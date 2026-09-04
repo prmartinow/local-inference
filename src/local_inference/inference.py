@@ -17,6 +17,18 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 
+def trim_process_memory() -> None:
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        if hasattr(libc, "malloc_trim"):
+            libc.malloc_trim(0)
+    except Exception:
+        pass
+
+
 def env_first(*names: str, default: str) -> str:
     for name in names:
         value = os.environ.get(name)
@@ -197,7 +209,7 @@ PADDLEOCR_CONCURRENCY = env_int_any(("LOCAL_INFERENCE_PADDLEOCR_CONCURRENCY", "P
 PADDLEOCR_QUEUE_LIMIT = env_int_any(("LOCAL_INFERENCE_PADDLEOCR_QUEUE_LIMIT", "PADDLEOCR_QUEUE_LIMIT"), 8)
 PADDLEOCR_LANG = env_str_any(("LOCAL_INFERENCE_PADDLEOCR_LANG", "MEDIA_OCR_LANG"), "en")
 
-EMBED_MAX_INPUT_CHARS = env_int_any(("EMBED_MAX_INPUT_CHARS", "QWEN_EMBED_MAX_INPUT_CHARS"), 12000)
+EMBED_MAX_INPUT_CHARS = env_int_any(("EMBED_MAX_INPUT_CHARS", "QWEN_EMBED_MAX_INPUT_CHARS"), 32000)
 RERANK_MAX_QUERY_CHARS = env_int_any(("RERANK_MAX_QUERY_CHARS", "QWEN_RERANK_MAX_QUERY_CHARS"), 1500)
 RERANK_MAX_CANDIDATES = env_int_any(("RERANK_MAX_CANDIDATES", "QWEN_RERANK_MAX_CANDIDATES"), 5)
 RERANK_MAX_CANDIDATE_CHARS = env_int_any(("RERANK_MAX_CANDIDATE_CHARS", "QWEN_RERANK_MAX_CANDIDATE_CHARS"), 2500)
@@ -626,6 +638,20 @@ guardrails = {
 app = FastAPI(title="Local Inference API", version="0.1.0")
 
 
+@app.on_event("startup")
+def _start_memory_trim_worker() -> None:
+    def _trim_worker() -> None:
+        while True:
+            time.sleep(60)
+            try:
+                trim_process_memory()
+            except Exception:
+                pass
+
+    worker = threading.Thread(target=_trim_worker, name="memory_trim_worker", daemon=True)
+    worker.start()
+
+
 def _as_list(input_value: str | list[str]) -> list[str]:
     if isinstance(input_value, str):
         return [input_value]
@@ -917,6 +943,8 @@ def run_with_guard(
         metrics.observe("local_inference_batch_size", batch_size, labels)
         if candidate_count:
             metrics.observe("local_inference_rerank_candidates", candidate_count, labels)
+        if batch_size > 32 or input_chars > 32000 or operation in {"batch_embed", "vl"}:
+            trim_process_memory()
 
 
 @app.get("/healthz")
@@ -1100,7 +1128,8 @@ def embed(request: EmbeddingRequest, http_request: Request) -> dict[str, Any]:
         if request.prompt_name is not None:
             kwargs["prompt_name"] = request.prompt_name
         started = time.time()
-        vectors = model.encode(request.inputs, **kwargs)
+        with torch.inference_mode():
+            vectors = model.encode(request.inputs, **kwargs)
         elapsed_ms = round((time.time() - started) * 1000, 2)
         py_vectors = _to_python_vectors(vectors)
         return {
@@ -1198,7 +1227,12 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
             elif any("json" in str(m.get("content", "")).lower() for m in request.messages):
                 llama_kwargs["response_format"] = {"type": "json_object"}
 
-            res = model.create_chat_completion(**llama_kwargs)
+            try:
+                res = model.create_chat_completion(**llama_kwargs)
+            except ValueError as exc:
+                if "context window" in str(exc).lower():
+                    raise HTTPException(status_code=413, detail=str(exc))
+                raise
             elapsed_ms = round((time.time() - started) * 1000, 2)
             choice = res["choices"][0]
             usage = res.get("usage", {})
@@ -1478,7 +1512,8 @@ def rerank(request: RerankRequest, http_request: Request) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
         if request.normalize:
             kwargs["activation_fn"] = torch.nn.Sigmoid()
-        scores = model.predict(pairs, **kwargs)
+        with torch.inference_mode():
+            scores = model.predict(pairs, **kwargs)
         elapsed_ms = round((time.time() - started) * 1000, 2)
         raw_scores = np.asarray(scores, dtype=np.float32).reshape(-1).tolist()
         ranked = sorted(

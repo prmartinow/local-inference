@@ -59,6 +59,22 @@ clamp_thread_var VECLIB_MAXIMUM_THREADS "${VECLIB_MAXIMUM_THREADS:-$effective}"
 clamp_thread_var PADDLE_NUM_THREADS "${PADDLE_NUM_THREADS:-$effective}"
 clamp_thread_var RAYON_NUM_THREADS "${RAYON_NUM_THREADS:-$effective}"
 
+# Memory allocator guards: restrict glibc arenas and enable aggressive trim to prevent multi-threaded memory bloat
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
+
+# Preload jemalloc if present to eliminate heap fragmentation and multi-arena retention
+use_jemalloc="${LOCAL_INFERENCE_USE_JEMALLOC:-1}"
+if [[ "$use_jemalloc" =~ ^(1|true|yes|on)$ ]] && [[ -z "${LD_PRELOAD:-}" ]]; then
+  for jepath in /usr/lib/x86_64-linux-gnu/libjemalloc.so.2 /usr/lib/x86_64-linux-gnu/libjemalloc.so /usr/lib/libjemalloc.so.2; do
+    if [[ -f "$jepath" ]]; then
+      export LD_PRELOAD="$jepath"
+      export MALLOC_CONF="${MALLOC_CONF:-background_thread:true,dirty_decay_ms:10000,muzzy_decay_ms:10000}"
+      break
+    fi
+  done
+fi
+
 affinity_enabled="${LOCAL_INFERENCE_CPU_GUARD_AFFINITY:-${WEB_OSINT_CPU_GUARD_AFFINITY:-1}}"
 affinity_range=""
 if [[ "$affinity_enabled" =~ ^(1|true|yes|on)$ ]] && command -v taskset >/dev/null 2>&1; then
@@ -69,7 +85,7 @@ if [[ "$affinity_enabled" =~ ^(1|true|yes|on)$ ]] && command -v taskset >/dev/nu
   fi
 fi
 
-echo "[local-inference-cpu-guard] total=$LOCAL_INFERENCE_CPU_TOTAL_THREADS reserved=$LOCAL_INFERENCE_CPU_RESERVED_THREADS effective=$LOCAL_INFERENCE_CPU_EFFECTIVE_THREADS affinity=${affinity_range:-none} torch=$INFERENCE_TORCH_THREADS omp=$OMP_NUM_THREADS mkl=$MKL_NUM_THREADS openblas=$OPENBLAS_NUM_THREADS paddle=$PADDLE_NUM_THREADS" >&2
+echo "[local-inference-cpu-guard] total=$LOCAL_INFERENCE_CPU_TOTAL_THREADS reserved=$LOCAL_INFERENCE_CPU_RESERVED_THREADS effective=$LOCAL_INFERENCE_CPU_EFFECTIVE_THREADS affinity=${affinity_range:-none} torch=$INFERENCE_TORCH_THREADS omp=$OMP_NUM_THREADS mkl=$MKL_NUM_THREADS openblas=$OPENBLAS_NUM_THREADS paddle=$PADDLE_NUM_THREADS jemalloc=${LD_PRELOAD:-none} arena_max=$MALLOC_ARENA_MAX" >&2
 
 if [[ -n "$affinity_range" ]]; then
   exec taskset -c "$affinity_range" "$@"

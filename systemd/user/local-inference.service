@@ -38,6 +38,8 @@ Environment=QWEN_VL_QUEUE_LIMIT=16
 Environment=QWEN_CHAT_CONCURRENCY=1
 Environment=QWEN_CHAT_QUEUE_LIMIT=4
 Environment=TOKENIZERS_PARALLELISM=false
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_CONF=background_thread:true,dirty_decay_ms:10000,muzzy_decay_ms:10000
 EnvironmentFile=-%h/.config/local-inference/local-inference.env
 ExecStartPre=%h/dev/prmartinow/local-inference/scripts/init_inference_venv.sh
 ExecStart=%h/dev/prmartinow/local-inference/scripts/run_inference_service.sh
