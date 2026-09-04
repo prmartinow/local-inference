@@ -26,6 +26,9 @@ if [[ "$effective" -lt 1 ]]; then
   effective=1
 fi
 
+# Hard-coded, permanent rule: 8 cores / 16 threads max per model for optimal 8-channel memory bus saturation
+MODEL_THREAD_CEILING=16
+
 clamp_thread_var() {
   local name="$1"
   local fallback="$2"
@@ -33,6 +36,10 @@ clamp_thread_var() {
 
   if ! is_uint "$raw" || [[ "$raw" -lt 1 ]]; then
     raw="$fallback"
+  fi
+  # Enforce hard ceiling of 16 threads max per model
+  if [[ "$raw" -gt "$MODEL_THREAD_CEILING" ]]; then
+    raw="$MODEL_THREAD_CEILING"
   fi
   if [[ "$raw" -gt "$effective" ]]; then
     raw="$effective"
@@ -48,16 +55,18 @@ export WEB_OSINT_CPU_TOTAL_THREADS="$detected_total"
 export WEB_OSINT_CPU_RESERVED_THREADS="$reserved"
 export WEB_OSINT_CPU_EFFECTIVE_THREADS="$effective"
 
-clamp_thread_var INFERENCE_TORCH_THREADS "${INFERENCE_TORCH_THREADS:-${QWEN_INFERENCE_TORCH_THREADS:-$effective}}"
+clamp_thread_var INFERENCE_TORCH_THREADS "${INFERENCE_TORCH_THREADS:-${QWEN_INFERENCE_TORCH_THREADS:-16}}"
 export QWEN_INFERENCE_TORCH_THREADS="$INFERENCE_TORCH_THREADS"
-clamp_thread_var OMP_NUM_THREADS "${OMP_NUM_THREADS:-$effective}"
-clamp_thread_var MKL_NUM_THREADS "${MKL_NUM_THREADS:-$effective}"
-clamp_thread_var OPENBLAS_NUM_THREADS "${OPENBLAS_NUM_THREADS:-$effective}"
-clamp_thread_var NUMEXPR_NUM_THREADS "${NUMEXPR_NUM_THREADS:-$effective}"
-clamp_thread_var BLIS_NUM_THREADS "${BLIS_NUM_THREADS:-$effective}"
-clamp_thread_var VECLIB_MAXIMUM_THREADS "${VECLIB_MAXIMUM_THREADS:-$effective}"
-clamp_thread_var PADDLE_NUM_THREADS "${PADDLE_NUM_THREADS:-$effective}"
-clamp_thread_var RAYON_NUM_THREADS "${RAYON_NUM_THREADS:-$effective}"
+clamp_thread_var OMP_NUM_THREADS "${OMP_NUM_THREADS:-16}"
+clamp_thread_var MKL_NUM_THREADS "${MKL_NUM_THREADS:-16}"
+clamp_thread_var OPENBLAS_NUM_THREADS "${OPENBLAS_NUM_THREADS:-16}"
+clamp_thread_var NUMEXPR_NUM_THREADS "${NUMEXPR_NUM_THREADS:-16}"
+clamp_thread_var BLIS_NUM_THREADS "${BLIS_NUM_THREADS:-16}"
+clamp_thread_var VECLIB_MAXIMUM_THREADS "${VECLIB_MAXIMUM_THREADS:-16}"
+clamp_thread_var PADDLE_NUM_THREADS "${PADDLE_NUM_THREADS:-16}"
+clamp_thread_var RAYON_NUM_THREADS "${RAYON_NUM_THREADS:-16}"
+clamp_thread_var LOCAL_INFERENCE_GGUF_THREADS "${LOCAL_INFERENCE_GGUF_THREADS:-16}"
+export QWEN_INFERENCE_GGUF_THREADS="$LOCAL_INFERENCE_GGUF_THREADS"
 
 # Memory allocator guards: restrict glibc arenas and enable aggressive trim to prevent multi-threaded memory bloat
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
@@ -78,7 +87,11 @@ fi
 affinity_enabled="${LOCAL_INFERENCE_CPU_GUARD_AFFINITY:-${WEB_OSINT_CPU_GUARD_AFFINITY:-1}}"
 affinity_range=""
 if [[ "$affinity_enabled" =~ ^(1|true|yes|on)$ ]] && command -v taskset >/dev/null 2>&1; then
-  if [[ "$effective" -eq 1 ]]; then
+  # On SMT systems (e.g. 48 threads on 24 physical cores), pin strictly to physical cores to avoid SMT cache/ALU contention
+  physical_cores=$(lscpu -p=CORE 2>/dev/null | grep -v '^#' | sort -u | wc -l || echo 24)
+  if [[ "$physical_cores" -ge 1 && "$physical_cores" -lt "$detected_total" ]]; then
+    affinity_range="0-$((physical_cores - 1))"
+  elif [[ "$effective" -eq 1 ]]; then
     affinity_range="0"
   else
     affinity_range="0-$((effective - 1))"

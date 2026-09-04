@@ -158,6 +158,10 @@ RESOLVED_VL_MODEL_NAME = resolve_model_name(VL_MODEL_DIR, "vl-embedding")
 RESOLVED_VL_GENERATIVE_MODEL_NAME = resolve_model_name(VL_GENERATIVE_MODEL_DIR, "vl-generative")
 
 
+# Hard-coded, permanent rule: 8 cores / 16 threads max per model for optimal 8-channel memory bus utilization
+MAX_MODEL_THREADS = 16
+
+
 def cpu_thread_guard() -> dict[str, int]:
     total = env_int_any(("LOCAL_INFERENCE_CPU_TOTAL_THREADS", "WEB_OSINT_CPU_TOTAL_THREADS"), os.cpu_count() or 1)
     total = max(1, total)
@@ -166,12 +170,14 @@ def cpu_thread_guard() -> dict[str, int]:
         reserved = total - 1 if total > 1 else 0
     effective = max(1, total - reserved)
     requested = max(1, env_int_any(("INFERENCE_TORCH_THREADS", "QWEN_INFERENCE_TORCH_THREADS"), effective))
-    torch_threads = min(requested, effective)
+    # Enforce hard invariant: never exceed 16 threads (8c/16t) per model
+    torch_threads = min(requested, effective, MAX_MODEL_THREADS)
     return {
         "total_threads": total,
         "reserved_threads": reserved,
         "effective_threads": effective,
         "requested_torch_threads": requested,
+        "max_model_threads": MAX_MODEL_THREADS,
         "torch_threads": torch_threads,
     }
 
@@ -529,7 +535,7 @@ class ModelRegistry:
                     model_path=str(model_file),
                     mmproj=str(mmproj_file) if mmproj_file else None,
                     n_ctx=8192,
-                    n_threads=n_threads_val,
+                    n_threads=min(n_threads_val, MAX_MODEL_THREADS),
                     verbose=False,
                 )
                 self._models[key] = LoadedModel(
