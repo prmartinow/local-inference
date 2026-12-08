@@ -1,15 +1,15 @@
 # local-inference
 
-Standalone local model-serving service for CPU-hosted Qwen inference on an RPC-style node.
+Shared CPU model serving for applications and Hindsight memory clients.
 
 The repo contains the model API code extracted from the Web OSINT local Qwen service and repackaged as a generic `local-inference` service. It does not include model weights, Hugging Face caches, logs, browser/session state, captured data, or secrets.
 
 ## What It Serves
 
-- Text embeddings: `Qwen/Qwen3-Embedding-8B`
-- Reranking: `Qwen/Qwen3-Reranker-8B`
+- Text embeddings with an operator-selected default, including BGE-M3 and exact Qwen selectors.
+- Reranking with the configured cross-encoder, including Ettin.
 - VL embeddings: `Qwen/Qwen3-VL-Embedding-8B`
-- Generative VL chat: `Qwen/Qwen3-VL-8B-Instruct`
+- Text and vision chat with explicitly enabled GGUF or Transformers checkpoints.
 - reCAPTCHA tile classification: `DannyLuna/recaptcha-classification-57k`
 - Text OCR and slider-gap matching: `ddddocr` bundled ONNX
 - Media/document OCR and layout text extraction: PaddleOCR 3.7 / PaddleX 3.7 / PaddlePaddle 3.3

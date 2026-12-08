@@ -4,38 +4,37 @@
 
 Model execution belongs in a shared local model-serving layer. Application services and batch jobs call that layer through an API; they do not own model weights, loading, concurrency, CPU thread policy, or retry policy.
 
-## Service Boundary
+## Serving paths
 
-```text
-model runtime services
-  load model weights
-  run inference
-  expose health, metrics, active/waiting state, and model inventory
-
-local-inference API
-  stable HTTP surface for embedding, rerank, VL, PaddleOCR media OCR, and helper routes
-  owns per-operation guardrails and observability
-
-client services
-  repo-analysis
-  Web OSINT embedding/search workers
-  dashboards and research search coordinators
-  media enrichment workers
-  batch backfills and evaluations
+```mermaid
+flowchart TB
+    general["Application and batch clients"] --> api["General API 18200"]
+    api --> queue["Bounded async queue per operation"]
+    queue --> cpu["Admitted CPU workers and shared model cache"]
+    rpc["RPC Hindsight"] --> decision["Decision and reranking 18206"]
+    rpc --> adapter["1536-dimensional embedding adapter 18207"]
+    guest["Guest Hindsight"] --> relay["Guest adapter and private mTLS relay"]
+    relay --> decision
+    relay --> adapter
+    adapter --> native["Resident Nemotron llama.cpp runtime 18208"]
 ```
 
-## Current Shape
+The general API owns loading, weights, CPU scheduling and metrics for its clients.
+An embedding request waiting for capacity consumes a queue position. Each lane
+dispatches admitted requests to its executor. Currently executing native code
+keeps its slot until completion, including after a caller disconnects.
 
-The first `local-inference` version is a single FastAPI process with lazy loading for:
+Applications may use the configurable text or visual embedding default or request
+an exact model ID. Search and indexing clients persist the returned embedding
+identity and their query/document prompt contracts. Moving a default or changing
+encoders can require an index migration. The deployed BGE text vectors, general
+Qwen visual vectors, and Hindsight Nemotron vectors occupy separate spaces.
 
-- Qwen text embeddings.
-- Qwen reranker.
-- Qwen VL embedding.
-- Qwen VL generative chat.
-- PaddleOCR media/document OCR.
-- Small specialized helper models for CAPTCHA/OCR routes.
-
-This keeps the current working behavior easy to operate while establishing the correct ownership boundary. Split heavyweight model families into separate runtime processes only when memory, fault isolation, scheduling, or deployment pressure justifies it.
+The memory workers have independent systemd identities. Both Hindsight installations
+use the same resident model instances and the guest keeps its own database and
+application credentials. Inspect the embedding, reranking and decision readiness
+on the actual caller path. See [release and recovery](MEMORY_SERVING.md) and
+[the mixed CPU replay](../benchmarks/README.md).
 
 ## Operational Rules
 

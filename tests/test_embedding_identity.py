@@ -43,6 +43,25 @@ class EmbeddingIdentityTests(unittest.TestCase):
             (directory / "tokenizer.json").write_text('{"different": true}')
             self.assertNotEqual(first["tokenizer"], contract()["tokenizer"])
 
+    def test_explicit_visual_id_records_its_own_artifact_even_with_another_default(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            qwen = root / "models/Qwen3-VL-Embedding-8B"
+            qwen.mkdir(parents=True)
+            (qwen / "model.safetensors").write_bytes(b"synthetic")
+            with (patch.object(inference, "DATA_ROOT", root),
+                  patch.object(inference, "VL_MODEL_DIR", root / "custom-visual"),
+                  patch.object(inference, "RESOLVED_VL_MODEL_NAME", "custom-visual")):
+                key, path, name = inference._embedding_target("Qwen/Qwen3-VL-Embedding-8B")
+                self.assertEqual((path, name), (qwen, "Qwen/Qwen3-VL-Embedding-8B"))
+                registry = inference.ModelRegistry()
+                with patch("sentence_transformers.SentenceTransformer", return_value=object()) as loader:
+                    model = registry.get_sentence_transformer(key, path, name)
+                    self.assertIs(registry.get_sentence_transformer(key, path, name), model)
+                loader.assert_called_once()
+                self.assertEqual(registry.embedding_artifact(qwen)["model"], name)
+                self.assertEqual(set(registry.loaded()), {name})
+
     def test_release_id_is_reported_without_loading_models(self):
         with patch.dict(os.environ, LOCAL_INFERENCE_RELEASE="release-123"):
             self.assertEqual(inference.health_snapshot()["release"], "release-123")

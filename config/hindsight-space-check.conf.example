@@ -1,0 +1,4 @@
+# Install as ~/.config/systemd/user/hindsight.service.d/60-embedding-space.conf.
+# Use the running Hindsight Python runtime that provides asyncpg.
+[Service]
+ExecStartPre=/path/to/hindsight-venv/bin/python %h/.local/share/local-inference-deploy/current/scripts/check-memory-space.py

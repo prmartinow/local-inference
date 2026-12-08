@@ -611,7 +611,7 @@ class ModelRegistry:
             item = self._models.get(f"embedding:{path.resolve()}")
             return item.artifact if item else None
 
-    def get_sentence_transformer(self, name: str, path: Path):
+    def get_sentence_transformer(self, name: str, path: Path, served_name: str):
         key = f"embedding:{path.resolve()}"
         with self._lock:
             item = self._models.get(key)
@@ -631,16 +631,8 @@ class ModelRegistry:
             )
             if hasattr(model, "max_seq_length"):
                 model.max_seq_length = DEFAULT_MAX_LENGTH
-            if name == "vl":
-                resolved_name = RESOLVED_VL_MODEL_NAME
-            elif name == "bge-m3":
-                resolved_name = "BAAI/bge-m3"
-            else:
-                resolved_name = RESOLVED_TEXT_MODEL_NAME
-            if name == "qwen-text":
-                resolved_name = "Qwen/Qwen3-Embedding-8B"
-            artifact = {**artifact_info(path), **encoder_settings(model), "model": resolved_name}
-            self._publish(key, resolved_name, model, artifact)
+            artifact = {**artifact_info(path), **encoder_settings(model), "model": served_name}
+            self._publish(key, served_name, model, artifact)
             return model
 
     def get_cross_encoder(self):
@@ -946,11 +938,6 @@ def _embedding_target(model_name: str) -> tuple[str, Path, str]:
 
 def embedding_target_if_known(model_name: str) -> tuple[str, Path, str] | None:
     normalized = model_name.strip().lower().replace("_", "-")
-    if normalized in {"text", "text-embedding", "embedding"}:
-        return "text", TEXT_MODEL_DIR, RESOLVED_TEXT_MODEL_NAME
-    if normalized in {"vl", "vl-image", "vl-embedding"}:
-        return "vl", VL_MODEL_DIR, RESOLVED_VL_MODEL_NAME
-
     # Only movable aliases above follow a default to a different checkpoint.
     exact_models = (
         ("qwen-text", "Qwen/Qwen3-Embedding-8B", DATA_ROOT / "models/Qwen3-Embedding-8B",
@@ -959,6 +946,17 @@ def embedding_target_if_known(model_name: str) -> tuple[str, Path, str] | None:
          VL_MODEL_DIR, RESOLVED_VL_MODEL_NAME),
         ("bge-m3", "BAAI/bge-m3", BGE_M3_MODEL_DIR, TEXT_MODEL_DIR, RESOLVED_TEXT_MODEL_NAME),
     )
+    if normalized in {"text", "text-embedding", "embedding", "vl", "vl-image", "vl-embedding"}:
+        if normalized.startswith("vl"):
+            key, path, name = "vl", VL_MODEL_DIR, RESOLVED_VL_MODEL_NAME
+        else:
+            key, path, name = "text", TEXT_MODEL_DIR, RESOLVED_TEXT_MODEL_NAME
+        # The model reported for a movable alias must agree with the exact ID
+        # regardless of which spelling populated the physical artifact cache.
+        for _, canonical, canonical_path, _, _ in exact_models:
+            if path.resolve() == canonical_path.resolve() or name.lower() in {canonical.lower(), canonical.split("/")[-1].lower()}:
+                return key, path, canonical
+        return key, path, name
     for key, canonical, default_path, configured_path, configured_name in exact_models:
         short_name = canonical.split("/")[-1].lower()
         selectors = {canonical.lower(), short_name}
@@ -1216,7 +1214,7 @@ async def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any
             model_key, path, served_name = target
 
             def do_embedding():
-                model = registry.get_sentence_transformer(model_key, path)
+                model = registry.get_sentence_transformer(model_key, path, served_name)
                 model.encode(["local inference warmup"], batch_size=1, normalize_embeddings=True)
 
             await run_with_guard("vl" if model_key == "vl" else "embed", served_name, http_request,
@@ -1332,7 +1330,7 @@ async def embed(request: EmbeddingRequest, http_request: Request) -> dict[str, A
     }
 
     def run_encode() -> dict[str, Any]:
-        model = registry.get_sentence_transformer(model_key, model_path)
+        model = registry.get_sentence_transformer(model_key, model_path, served_name)
         kwargs: dict[str, Any] = {
             "batch_size": batch_size,
             "normalize_embeddings": request.normalize,

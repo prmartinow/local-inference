@@ -48,3 +48,37 @@ python3 scripts/install-guest-adapter.py activate --agents "$agents" --upstream 
 ```
 
 Staging prints a content SHA-256 and verifies the files at that digest. The installer stores the preceding model-client service block in the deployment's private `.local-inference-adapter` directory. Activation preserves the guest TLS mount and private network and recreates only model-client. Run `python3 scripts/install-guest-adapter.py rollback --agents "$agents"` to restore the previous service block and process. The previous adapter's allowlist supports the new passive checks after the RPC workers have been updated.
+
+## Preserve the first migration rollback before advancing the legacy checkout
+
+The original unit backup records prior symlink targets. The pre-release deployment also runs scripts from its working checkout. Freeze that checkout while it still contains the original on-disk worker implementations and overrides. This command creates a separate mode-0700 restore bundle, resolves the recognized unit symlinks, and rewrites checkout references in the captured unit files to the frozen source tree. It preserves the first backup. It captures the known launch scripts, Python modules, dependency list and operational document. Site environment files, model weights, TLS material and external environments remain on the host.
+
+```sh
+frozen=$(python3 scripts/release.py freeze-legacy "$first_unit_backup" --checkout "$legacy_checkout")
+unit_test_dir=$(mktemp -d)
+python3 scripts/release.py --unit-dir "$unit_test_dir" restore-units "$frozen"
+SYSTEMD_UNIT_PATH="$unit_test_dir:" systemd-analyze --user verify "$unit_test_dir/"*.service "$unit_test_dir/local-inference-memory.target"
+```
+
+Record the printed absolute bundle path. Keep it at that location. A migration rollback uses `python3 scripts/release.py restore-units "$frozen"`, followed by `systemctl --user daemon-reload` and coordinated restarts of the affected services. Restoration verifies the frozen checksums before replacing unit files. Check each service and both memory client paths afterwards. This restores the captured code on disk with the host's provisioned runtimes and environments. A historical process that loaded an older revision may have served different behavior.
+
+## Restored index compatibility
+
+The qualified Hindsight clients use the OpenAI-shaped Nemotron API at 1,536 dimensions and prepend `query: ` and `passage: ` respectively. The native launcher checks the selected GGUF against the release's SHA-256 manifest before starting llama.cpp with mean pooling. The adapter escapes opening special-token delimiters, keeps the first 1,536 of 2,048 coordinates and renormalizes the result.
+
+Run `python scripts/check-memory-space.py` in the Hindsight client environment after a restore and before serving traffic. It uses the client's installed asyncpg and connection configuration in a read-only transaction. Both `memory_units.embedding` and `mental_models.embedding` must have the expected pgvector width and the model marker recorded by Hindsight's re-embedding procedure. Use `--schema` for a non-default schema. For a container, mount or copy the single script and run it using the application environment. It reads no document content. A failed check calls for inspecting the restored schema or performing a verified re-embedding migration before startup.
+
+### Check the guest Hindsight database on startup and restore
+
+Each Hindsight installation uses its own database. The shared adapter cannot verify which stored vector space a particular client will search. The guest preflight runs `scripts/check-memory-space.py` with that Hindsight instance’s existing environment and database credentials. It verifies both persisted embedding markers, 1,536 dimensions and the effective query/passage configuration before handing the original command and environment to the guest’s existing entrypoint. A mismatch prevents startup. Hold ingestion and search during database restoration, then start Hindsight with this check in place.
+
+Stage `scripts/{check-memory-space,hindsight-space-entrypoint,install-guest-adapter}.py` from the same commit, preserving relative paths. On the guest run:
+
+```sh
+python3 scripts/install-guest-adapter.py stage --service hindsight --agents "$agents"
+python3 scripts/install-guest-adapter.py activate --service hindsight --agents "$agents"
+```
+
+Activation tests the preflight in the existing container before replacing it. The installer changes only the Hindsight startup-script mounts, preserves its Compose entrypoint, command, secret mounts and environment configuration, then waits for Hindsight’s local health endpoint. The receipt contains only the changed mount lines. Run `python3 scripts/install-guest-adapter.py rollback --service hindsight --agents "$agents"` to restore the previous mounts and check the original service’s health.
+
+For the RPC Hindsight client, install `config/hindsight-space-check.conf.example` as a user-service drop-in with the actual Hindsight Python interpreter. Its startup check uses the client's own database connection and effective prefix settings, reads the stored identity of both vector columns in a read-only transaction, and stops startup on a mismatch. Preserve host-specific `RequiresMountsFor=` settings for the mounted model store when adopting full unit files.

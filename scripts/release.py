@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -81,7 +82,94 @@ def select(root, revision):
     atomic_link(current, Path("releases") / revision)
 
 
+# The pre-release deployment mixed tracked code with four model-worker modules
+# present only in the working tree. Capture its runnable inputs explicitly.
+LEGACY_INPUTS = (
+    "src/local_inference/__init__.py", "src/local_inference/inference.py",
+    "src/local_inference/hindsight_models.py", "src/local_inference/hindsight_readiness.py",
+    "src/local_inference/nemotron_embeddings.py", "src/local_inference/memory_relay.py",
+    "scripts/run_inference_service.sh", "scripts/run_with_cpu_thread_guard.sh",
+    "scripts/init_inference_venv.sh", "requirements.txt", "docs/LOCAL_INFERENCE.md",
+)
+
+
+def freeze_legacy(root, original, checkout):
+    """Make an independent restore-units bundle before changing the old checkout."""
+    checkout = checkout.resolve(strict=True)
+    records = json.loads((original / "units.json").read_text())
+    known = {*MANAGED, *(name + ".d/90-local-inference.conf" for name in SERVICES)}
+    if not records or not set(records) <= known:
+        raise ValueError("Unrecognized legacy unit records")
+    prefixes = [str(checkout)]
+    if checkout.is_relative_to(Path.home()):
+        prefixes.append("%h/" + checkout.relative_to(Path.home()).as_posix())
+    pattern = re.compile(r"(?<![\w./-])(?:" + "|".join(map(re.escape, prefixes)) + r")(?=/|[\s\"']|$)")
+    backups = root / "unit-backups"
+    backups.mkdir(mode=0o700, exist_ok=True)
+    bundle = Path(tempfile.mkdtemp(prefix="frozen-legacy-", dir=backups)).absolute()
+    tree = bundle / "runtime"
+    # Substituted paths appear in systemd executable argument lists and specifiers.
+    if not re.fullmatch(r"[a-zA-Z0-9_./-]+", str(tree)):
+        bundle.rmdir()
+        raise ValueError("Frozen runtime location must be a plain absolute systemd path")
+    try:
+        for name in LEGACY_INPUTS:
+            source = (checkout / name).resolve(strict=True)
+            if not source.is_relative_to(checkout) or not source.is_file():
+                raise ValueError(f"Unexpected legacy runtime input: {name}")
+            dest = tree / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest)
+            dest.chmod(0o500 if os.access(source, os.X_OK) else 0o400)
+
+        frozen = {}
+        for name, state in records.items():
+            if state == "missing":
+                frozen[name] = "missing"
+                continue
+            if state == "file":
+                source = original / name
+                if source.is_symlink():
+                    raise ValueError(f"Expected regular backup file: {name}")
+            elif isinstance(state, dict) and "symlink" in state:
+                source = Path(state["symlink"]).resolve(strict=True)
+                if source != checkout / "systemd/user" / name:
+                    raise ValueError(f"Unrecognized legacy symlink target for {name}")
+            else:
+                raise ValueError(f"Invalid record for {name}")
+            # Copy the unit text only. Credentials and EnvironmentFile contents
+            # remain provisioned by the host just as they were before cutover.
+            contents = pattern.sub(lambda match: str(tree), source.read_text())
+            dest = bundle / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(contents)
+            dest.chmod(source.stat().st_mode & 0o777)
+            frozen[name] = "file"
+
+        (bundle / "units.json").write_text(json.dumps(frozen, sort_keys=True))
+        sha = {}
+        for path in sorted(bundle.rglob("*")):
+            if path.is_file():
+                with path.open("rb") as stream:
+                    sha[path.relative_to(bundle).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+        (bundle / "frozen-sha256.json").write_text(json.dumps(sha, indent=2) + "\n")
+        return bundle
+    except BaseException:
+        shutil.rmtree(bundle)
+        raise
+
+
+def verify_frozen(backup):
+    manifest = backup / "frozen-sha256.json"
+    if manifest.exists():
+        for name, expected in json.loads(manifest.read_text()).items():
+            with (backup / name).open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                    raise ValueError(f"Frozen rollback artifact has changed: {name}")
+
+
 def restore(backup, unit_dir):
+    verify_frozen(backup)
     records = json.loads((backup / "units.json").read_text())
     for name, state in records.items():
         path = unit_dir / name
@@ -156,12 +244,17 @@ def main():
     command.add_argument("--repo", type=Path, default=REPO)
     sub.add_parser("select").add_argument("revision")
     sub.add_parser("install-units")
+    freeze = sub.add_parser("freeze-legacy")
+    freeze.add_argument("backup", type=Path)
+    freeze.add_argument("--checkout", type=Path, required=True)
     sub.add_parser("restore-units").add_argument("backup", type=Path)
     args = parser.parse_args()
     root = args.root.absolute()
     with locked(root):
         if args.action == "stage":
             print(stage(root, args.repo, args.revision))
+        elif args.action == "freeze-legacy":
+            print(freeze_legacy(root, args.backup, args.checkout))
         elif args.action == "select":
             select(root, args.revision)
         elif args.action == "install-units":

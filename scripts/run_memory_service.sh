@@ -21,6 +21,12 @@ case "${1:?expected a worker name}" in
             --host 127.0.0.1 --port "${LOCAL_INFERENCE_EMBEDDINGS_PORT:-18207}" --no-access-log
         ;;
     llama)
+        # Verify the selected bytes even when a deployment overrides the file path.
+        expected=$(awk '$2 ~ /\/Nemotron-3[.]5-Embed-1B-Q8_0[.]gguf$/ {print $1}' "$release_dir/config/memory-weights.sha256")
+        [[ "$expected" =~ ^[[:xdigit:]]{64}$ ]] || { echo "Missing Nemotron digest" >&2; exit 1; }
+        printf '%s  %s\n' "$expected" "${LOCAL_INFERENCE_NEMOTRON_GGUF:?}" | sha256sum --check --status || {
+            echo "Nemotron GGUF differs from the qualified embedding space" >&2; exit 1;
+        }
         exec "${LOCAL_INFERENCE_LLAMA_SERVER:?}" -m "${LOCAL_INFERENCE_NEMOTRON_GGUF:?}" \
             --host 127.0.0.1 --port "${LOCAL_INFERENCE_LLAMA_PORT:-18208}" --metrics \
             --embeddings --pooling mean --n-gpu-layers 0 --threads "${LOCAL_INFERENCE_LLAMA_THREADS:-16}" \
