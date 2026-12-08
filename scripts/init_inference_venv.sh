@@ -17,10 +17,21 @@ export PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT="${PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT:
 
 UV_BIN="${UV_BIN:-$(command -v uv || echo "$HOME/.local/bin/uv")}"
 
-if [[ ! -x "$VENV/bin/python" ]] || ! "$VENV/bin/python" -c "import sys; assert sys.version_info[:2] == (3, 12)" >/dev/null 2>&1; then
+if [[ ! -f "$VENV/pyvenv.cfg" || ! -x "$VENV/bin/python" ]] || ! "$VENV/bin/python" -I -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))'; then
+  if [[ ! -x "$UV_BIN" ]]; then
+    echo "Python 3.12 environment creation requires an executable uv: $UV_BIN" >&2
+    exit 1
+  fi
   echo "[$(date -Is)] creating local inference Python 3.12 venv: $VENV"
-  rm -rf "$VENV"
-  "$UV_BIN" venv --python 3.12 "$VENV"
+  venv_args=()
+  if [[ -L "$(realpath -ms -- "$VENV")" ]]; then
+    echo "Cannot recreate a virtual environment through a symlink: $VENV" >&2
+    exit 1
+  elif [[ -f "$VENV/pyvenv.cfg" ]]; then
+    venv_args+=(--clear)
+  fi
+  # Clear only an existing virtual environment. uv rejects other nonempty targets.
+  UV_VENV_CLEAR=0 "$UV_BIN" venv --python 3.12 "${venv_args[@]}" "$VENV"
 fi
 
 if [[ -x "$UV_BIN" ]]; then

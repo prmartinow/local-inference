@@ -1,22 +1,41 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-is_uint() {
-  [[ "${1:-}" =~ ^[0-9]+$ ]]
+uint_or_default() {
+  if [[ "$1" =~ ^0*([1-9][0-9]*|0)$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+  else
+    echo "$2"
+  fi
 }
 
-detected_total="${LOCAL_INFERENCE_CPU_TOTAL_THREADS:-${WEB_OSINT_CPU_TOTAL_THREADS:-}}"
-if ! is_uint "$detected_total" || [[ "$detected_total" -lt 1 ]]; then
-  detected_total="$(nproc --all 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)"
-fi
-if ! is_uint "$detected_total" || [[ "$detected_total" -lt 1 ]]; then
-  detected_total=1
+allowed_cpus=()
+if [[ -r /proc/self/status ]]; then
+  # Read the inherited mask, including systemd CPUAffinity and container cpusets.
+  allowed_list=$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status)
+  IFS=, read -ra ranges <<< "$allowed_list"
+  for range in "${ranges[@]}"; do
+    for ((cpu=${range%-*}; cpu<=${range#*-}; cpu++)); do
+      allowed_cpus+=("$cpu")
+    done
+  done
 fi
 
-reserved="${LOCAL_INFERENCE_CPU_RESERVED_THREADS:-${WEB_OSINT_CPU_RESERVED_THREADS:-2}}"
-if ! is_uint "$reserved"; then
-  reserved=2
+detected_total=$(uint_or_default "${LOCAL_INFERENCE_CPU_TOTAL_THREADS:-${WEB_OSINT_CPU_TOTAL_THREADS:-}}" 0)
+if ((detected_total < 1)); then
+  detected_total=${#allowed_cpus[@]}
+  if ((detected_total == 0)); then
+    detected_total="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+  fi
 fi
+if ((detected_total < 1)); then
+  detected_total=1
+fi
+if ((${#allowed_cpus[@]} > 0 && detected_total > ${#allowed_cpus[@]})); then
+  detected_total=${#allowed_cpus[@]}
+fi
+
+reserved=$(uint_or_default "${LOCAL_INFERENCE_CPU_RESERVED_THREADS:-${WEB_OSINT_CPU_RESERVED_THREADS:-}}" 2)
 if [[ "$reserved" -ge "$detected_total" ]]; then
   reserved=$((detected_total > 1 ? detected_total - 1 : 0))
 fi
@@ -28,21 +47,42 @@ fi
 
 # Hard-coded, permanent rule: 8 cores / 16 threads max per model for optimal 8-channel memory bus saturation
 MODEL_THREAD_CEILING=16
+thread_limit=$((effective < MODEL_THREAD_CEILING ? effective : MODEL_THREAD_CEILING))
+
+affinity_enabled="${LOCAL_INFERENCE_CPU_GUARD_AFFINITY:-${WEB_OSINT_CPU_GUARD_AFFINITY:-1}}"
+affinity_range=""
+if [[ "$affinity_enabled" =~ ^(1|true|yes|on)$ ]] && command -v taskset >/dev/null 2>&1; then
+  declare -A seen_cores=()
+  pinned=()
+  for cpu in "${allowed_cpus[@]}"; do
+    # Siblings share a list even when the allowed IDs are sparse or on another socket.
+    topology="/sys/devices/system/cpu/cpu$cpu/topology/thread_siblings_list"
+    siblings=$cpu
+    if [[ -r "$topology" ]]; then
+      read -r siblings < "$topology" || siblings=$cpu
+    fi
+    if [[ -z "${seen_cores[$siblings]:-}" ]]; then
+      seen_cores[$siblings]=1
+      pinned+=("$cpu")
+      if ((${#pinned[@]} == effective)); then break; fi
+    fi
+  done
+  if ((${#pinned[@]})); then
+    affinity_range=$(IFS=,; echo "${pinned[*]}")
+    if ((${#pinned[@]} < thread_limit)); then thread_limit=${#pinned[@]}; fi
+  fi
+fi
 
 clamp_thread_var() {
   local name="$1"
-  local fallback="$2"
-  local raw="${!name:-$fallback}"
+  local raw
+  raw=$(uint_or_default "${!name:-${2:-}}" "$MODEL_THREAD_CEILING")
 
-  if ! is_uint "$raw" || [[ "$raw" -lt 1 ]]; then
-    raw="$fallback"
-  fi
-  # Enforce hard ceiling of 16 threads max per model
-  if [[ "$raw" -gt "$MODEL_THREAD_CEILING" ]]; then
+  if ((raw < 1)); then
     raw="$MODEL_THREAD_CEILING"
   fi
-  if [[ "$raw" -gt "$effective" ]]; then
-    raw="$effective"
+  if [[ "$raw" -gt "$thread_limit" ]]; then
+    raw="$thread_limit"
   fi
   export "$name=$raw"
 }
@@ -55,17 +95,17 @@ export WEB_OSINT_CPU_TOTAL_THREADS="$detected_total"
 export WEB_OSINT_CPU_RESERVED_THREADS="$reserved"
 export WEB_OSINT_CPU_EFFECTIVE_THREADS="$effective"
 
-clamp_thread_var INFERENCE_TORCH_THREADS "${INFERENCE_TORCH_THREADS:-${QWEN_INFERENCE_TORCH_THREADS:-16}}"
+clamp_thread_var INFERENCE_TORCH_THREADS "${QWEN_INFERENCE_TORCH_THREADS:-}"
 export QWEN_INFERENCE_TORCH_THREADS="$INFERENCE_TORCH_THREADS"
-clamp_thread_var OMP_NUM_THREADS "${OMP_NUM_THREADS:-16}"
-clamp_thread_var MKL_NUM_THREADS "${MKL_NUM_THREADS:-16}"
-clamp_thread_var OPENBLAS_NUM_THREADS "${OPENBLAS_NUM_THREADS:-16}"
-clamp_thread_var NUMEXPR_NUM_THREADS "${NUMEXPR_NUM_THREADS:-16}"
-clamp_thread_var BLIS_NUM_THREADS "${BLIS_NUM_THREADS:-16}"
-clamp_thread_var VECLIB_MAXIMUM_THREADS "${VECLIB_MAXIMUM_THREADS:-16}"
-clamp_thread_var PADDLE_NUM_THREADS "${PADDLE_NUM_THREADS:-16}"
-clamp_thread_var RAYON_NUM_THREADS "${RAYON_NUM_THREADS:-16}"
-clamp_thread_var LOCAL_INFERENCE_GGUF_THREADS "${LOCAL_INFERENCE_GGUF_THREADS:-16}"
+clamp_thread_var OMP_NUM_THREADS
+clamp_thread_var MKL_NUM_THREADS
+clamp_thread_var OPENBLAS_NUM_THREADS
+clamp_thread_var NUMEXPR_NUM_THREADS
+clamp_thread_var BLIS_NUM_THREADS
+clamp_thread_var VECLIB_MAXIMUM_THREADS
+clamp_thread_var PADDLE_NUM_THREADS
+clamp_thread_var RAYON_NUM_THREADS
+clamp_thread_var LOCAL_INFERENCE_GGUF_THREADS "${QWEN_INFERENCE_GGUF_THREADS:-}"
 export QWEN_INFERENCE_GGUF_THREADS="$LOCAL_INFERENCE_GGUF_THREADS"
 
 # Memory allocator guards: restrict glibc arenas and enable aggressive trim to prevent multi-threaded memory bloat
@@ -82,20 +122,6 @@ if [[ "$use_jemalloc" =~ ^(1|true|yes|on)$ ]] && [[ -z "${LD_PRELOAD:-}" ]]; the
       break
     fi
   done
-fi
-
-affinity_enabled="${LOCAL_INFERENCE_CPU_GUARD_AFFINITY:-${WEB_OSINT_CPU_GUARD_AFFINITY:-1}}"
-affinity_range=""
-if [[ "$affinity_enabled" =~ ^(1|true|yes|on)$ ]] && command -v taskset >/dev/null 2>&1; then
-  # On SMT systems (e.g. 48 threads on 24 physical cores), pin strictly to physical cores to avoid SMT cache/ALU contention
-  physical_cores=$(lscpu -p=CORE 2>/dev/null | grep -v '^#' | sort -u | wc -l || echo 24)
-  if [[ "$physical_cores" -ge 1 && "$physical_cores" -lt "$detected_total" ]]; then
-    affinity_range="0-$((physical_cores - 1))"
-  elif [[ "$effective" -eq 1 ]]; then
-    affinity_range="0"
-  else
-    affinity_range="0-$((effective - 1))"
-  fi
 fi
 
 echo "[local-inference-cpu-guard] total=$LOCAL_INFERENCE_CPU_TOTAL_THREADS reserved=$LOCAL_INFERENCE_CPU_RESERVED_THREADS effective=$LOCAL_INFERENCE_CPU_EFFECTIVE_THREADS affinity=${affinity_range:-none} torch=$INFERENCE_TORCH_THREADS omp=$OMP_NUM_THREADS mkl=$MKL_NUM_THREADS openblas=$OPENBLAS_NUM_THREADS paddle=$PADDLE_NUM_THREADS jemalloc=${LD_PRELOAD:-none} arena_max=$MALLOC_ARENA_MAX" >&2
