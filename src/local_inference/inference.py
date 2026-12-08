@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import threading
@@ -375,8 +376,7 @@ class Guardrail:
         self.concurrency = max(1, concurrency)
         self.queue_limit = max(0, queue_limit)
         self.queue_timeout = None if queue_timeout is None else max(0.0, queue_timeout)
-        self._semaphore = threading.BoundedSemaphore(self.concurrency)
-        self._lock = threading.Lock()
+        self._condition = threading.Condition()
         self._waiting = 0
         self._active = 0
         self._active_requests: dict[int, dict[str, Any]] = {}
@@ -384,44 +384,40 @@ class Guardrail:
 
     @contextmanager
     def slot(self, metadata: dict[str, Any] | None = None):
-        queued_at = time.time()
-        with self._lock:
-            if self._waiting >= self.queue_limit:
-                raise HTTPException(status_code=429, detail=f"{self.name} queue is full")
-            self._waiting += 1
-        if self.queue_timeout is None:
-            acquired = self._semaphore.acquire()
-        else:
-            acquired = self._semaphore.acquire(timeout=self.queue_timeout)
-        wait_seconds = time.time() - queued_at
-        request_id = 0
-        with self._lock:
-            self._waiting -= 1
-            if acquired:
-                self._active += 1
-                self._next_request_id += 1
-                request_id = self._next_request_id
-                started_at = time.time()
-                self._active_requests[request_id] = {
-                    "request_id": request_id,
-                    "operation": self.name,
-                    "started_at": started_at,
-                    "started_at_iso": utc_timestamp(started_at),
-                    **json_safe(metadata or {}),
-                }
-        if not acquired:
-            raise HTTPException(status_code=503, detail=f"{self.name} queue wait timed out")
+        queued_at = time.monotonic()
+        with self._condition:
+            if self._active >= self.concurrency:
+                if self._waiting >= self.queue_limit:
+                    raise HTTPException(status_code=429, detail=f"{self.name} queue is full")
+                self._waiting += 1
+                try:
+                    if not self._condition.wait_for(lambda: self._active < self.concurrency, self.queue_timeout):
+                        raise HTTPException(status_code=503, detail=f"{self.name} queue wait timed out")
+                finally:
+                    self._waiting -= 1
+            wait_seconds = time.monotonic() - queued_at
+            self._next_request_id += 1
+            request_id = self._next_request_id
+            started_at = time.time()
+            self._active_requests[request_id] = {
+                "request_id": request_id,
+                "operation": self.name,
+                "started_at": started_at,
+                "started_at_iso": utc_timestamp(started_at),
+                **json_safe(metadata or {}),
+            }
+            self._active += 1
         try:
             yield wait_seconds
         finally:
-            with self._lock:
+            with self._condition:
                 self._active -= 1
                 self._active_requests.pop(request_id, None)
-            self._semaphore.release()
+                self._condition.notify()
 
     def snapshot(self) -> dict[str, Any]:
         now = time.time()
-        with self._lock:
+        with self._condition:
             active_requests = []
             for request in self._active_requests.values():
                 started_at = float(request.get("started_at") or now)
@@ -444,10 +440,16 @@ class Guardrail:
 class ModelRegistry:
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        # Model construction holds _lock. Health checks only need published entries.
+        self._models_lock = threading.Lock()
         self._models: dict[str, LoadedModel] = {}
 
+    def _publish(self, key: str, name: str, model: Any) -> None:
+        with self._models_lock:
+            self._models[key] = LoadedModel(name=name, loaded_at=time.time(), model=model)
+
     def loaded(self) -> dict[str, Any]:
-        with self._lock:
+        with self._models_lock:
             return {
                 item.name: {
                     "loaded_at": item.loaded_at,
@@ -481,7 +483,7 @@ class ModelRegistry:
                 resolved_name = "BAAI/bge-m3"
             else:
                 resolved_name = RESOLVED_TEXT_MODEL_NAME
-            self._models[name] = LoadedModel(name=resolved_name, loaded_at=time.time(), model=model)
+            self._publish(name, resolved_name, model)
             return model
 
     def get_cross_encoder(self):
@@ -502,7 +504,7 @@ class ModelRegistry:
                 trust_remote_code=True,
                 max_length=DEFAULT_MAX_LENGTH,
             )
-            self._models["reranker"] = LoadedModel(name=RESOLVED_RERANKER_MODEL_NAME, loaded_at=time.time(), model=model)
+            self._publish("reranker", RESOLVED_RERANKER_MODEL_NAME, model)
             return model
 
     def get_vl_generative(self, requested_model: str | None = None):
@@ -538,11 +540,7 @@ class ModelRegistry:
                     n_threads=min(n_threads_val, MAX_MODEL_THREADS),
                     verbose=False,
                 )
-                self._models[key] = LoadedModel(
-                    name=model_name,
-                    loaded_at=time.time(),
-                    model=(llm, None),
-                )
+                self._publish(key, model_name, (llm, None))
                 return llm, None
 
             from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -557,11 +555,7 @@ class ModelRegistry:
                 str(model_dir),
                 trust_remote_code=True,
             )
-            self._models[key] = LoadedModel(
-                name=model_name,
-                loaded_at=time.time(),
-                model=(model, processor),
-            )
+            self._publish(key, model_name, (model, processor))
             return model, processor
 
     def get_recaptcha_classifier(self):
@@ -576,11 +570,7 @@ class ModelRegistry:
             from ultralytics import YOLO
 
             model = YOLO(str(RECAPTCHA_MODEL_PATH), task="classify")
-            self._models["recaptcha_classifier"] = LoadedModel(
-                name=RESOLVED_RECAPTCHA_MODEL_NAME,
-                loaded_at=time.time(),
-                model=model,
-            )
+            self._publish("recaptcha_classifier", RESOLVED_RECAPTCHA_MODEL_NAME, model)
             return model
 
     def get_ocr(self):
@@ -596,11 +586,7 @@ class ModelRegistry:
                 "ocr": ddddocr.DdddOcr(show_ad=False),
                 "slide": ddddocr.DdddOcr(ocr=False, det=False, show_ad=False),
             }
-            self._models["ocr"] = LoadedModel(
-                name="ocr",
-                loaded_at=time.time(),
-                model=bundle,
-            )
+            self._publish("ocr", "ocr", bundle)
             return bundle
 
     def get_paddleocr(self, lang: str):
@@ -616,14 +602,14 @@ class ModelRegistry:
             kwargs = {"lang": lang}
             with suppress(TypeError):
                 model = PaddleOCR(use_textline_orientation=True, **kwargs)
-                self._models[model_key] = LoadedModel(name=model_key, loaded_at=time.time(), model=model)
+                self._publish(model_key, model_key, model)
                 return model
             with suppress(TypeError):
                 model = PaddleOCR(use_angle_cls=True, **kwargs)
-                self._models[model_key] = LoadedModel(name=model_key, loaded_at=time.time(), model=model)
+                self._publish(model_key, model_key, model)
                 return model
             model = PaddleOCR(**kwargs)
-            self._models[model_key] = LoadedModel(name=model_key, loaded_at=time.time(), model=model)
+            self._publish(model_key, model_key, model)
             return model
 
 
@@ -775,7 +761,7 @@ def validate_rerank_request(request: RerankRequest) -> None:
         )
 
 
-def _embedding_model(model_name: str):
+def _embedding_target(model_name: str) -> tuple[str, Path, str]:
     normalized = model_name.lower().replace("_", "-")
     if normalized in {
         "text",
@@ -784,7 +770,7 @@ def _embedding_model(model_name: str):
         "text-embedding",
         RESOLVED_TEXT_MODEL_NAME.lower().replace("_", "-"),
     }:
-        return registry.get_sentence_transformer("text", TEXT_MODEL_DIR), RESOLVED_TEXT_MODEL_NAME
+        return "text", TEXT_MODEL_DIR, RESOLVED_TEXT_MODEL_NAME
     if normalized in {
         "vl",
         "vl-image",
@@ -793,14 +779,14 @@ def _embedding_model(model_name: str):
         "vl-embedding",
         RESOLVED_VL_MODEL_NAME.lower().replace("_", "-"),
     }:
-        return registry.get_sentence_transformer("vl", VL_MODEL_DIR), RESOLVED_VL_MODEL_NAME
+        return "vl", VL_MODEL_DIR, RESOLVED_VL_MODEL_NAME
     if normalized in {
         "bge-m3",
         "bge_m3",
         "baai/bge-m3",
         "baai-bge-m3",
     }:
-        return registry.get_sentence_transformer("bge-m3", BGE_M3_MODEL_DIR), "BAAI/bge-m3"
+        return "bge-m3", BGE_M3_MODEL_DIR, "BAAI/bge-m3"
     raise HTTPException(status_code=400, detail=f"unknown embedding model selector: {model_name}")
 
 
@@ -954,7 +940,13 @@ def run_with_guard(
 
 
 @app.get("/healthz")
-def healthz() -> dict[str, Any]:
+async def healthz() -> dict[str, Any]:
+    # Synchronous inference can occupy all of Starlette's AnyIO worker slots.
+    # Run diagnostics on asyncio's bounded default executor.
+    return await asyncio.to_thread(health_snapshot)
+
+
+def health_snapshot() -> dict[str, Any]:
     return {
         "ok": True,
         "device": DEVICE,
@@ -1108,9 +1100,9 @@ def embed(request: EmbeddingRequest, http_request: Request) -> dict[str, Any]:
     if not request.inputs:
         raise HTTPException(status_code=400, detail="inputs must not be empty")
     validate_embedding_inputs(request.inputs)
-    model, served_name = _embedding_model(request.model)
+    model_key, model_path, served_name = _embedding_target(request.model)
     batch_size = request.batch_size or DEFAULT_BATCH_SIZE
-    operation = "vl" if served_name in {RESOLVED_VL_MODEL_NAME, "Qwen3-VL-Embedding-8B"} else "embed"
+    operation = "vl" if model_key == "vl" else "embed"
     if request.prompt or request.prompt_name:
         operation = "vl" if operation == "vl" else "query_embed"
     elif operation == "embed" and is_batch_embedding_request(http_request):
@@ -1123,6 +1115,7 @@ def embed(request: EmbeddingRequest, http_request: Request) -> dict[str, Any]:
     }
 
     def run_encode() -> dict[str, Any]:
+        model = registry.get_sentence_transformer(model_key, model_path)
         kwargs: dict[str, Any] = {
             "batch_size": batch_size,
             "normalize_embeddings": request.normalize,
@@ -1544,5 +1537,6 @@ def rerank(request: RerankRequest, http_request: Request) -> dict[str, Any]:
 
 
 @app.get("/metrics")
-def prometheus_metrics() -> Response:
-    return Response(metrics.prometheus(guardrails), media_type="text/plain; version=0.0.4")
+async def prometheus_metrics() -> Response:
+    data = await asyncio.to_thread(metrics.prometheus, guardrails)
+    return Response(data, media_type="text/plain; version=0.0.4")
