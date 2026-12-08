@@ -9,12 +9,28 @@ HF_HOME="${HF_HOME:-$DATA_ROOT/huggingface}"
 HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME/hub}"
 HF_XET_CACHE="${HF_XET_CACHE:-$HF_HOME/xet}"
 HF_TOKEN_FILE="${HF_TOKEN_FILE:-${LOCAL_INFERENCE_HF_TOKEN_FILE:-}}"
-MODEL_MANIFEST="${LOCAL_INFERENCE_CANDIDATE_MODEL_MANIFEST:-${WEB_OSINT_CANDIDATE_MODEL_MANIFEST:-$DATA_ROOT/model-download-manifests/candidate-models.tsv}}"
+MODEL_MANIFEST="${LOCAL_INFERENCE_CANDIDATE_MODEL_MANIFEST:-${WEB_OSINT_CANDIDATE_MODEL_MANIFEST:-}}"
 MAX_PARALLEL="${LOCAL_INFERENCE_CANDIDATE_DOWNLOAD_JOBS:-${WEB_OSINT_CANDIDATE_DOWNLOAD_JOBS:-4}}"
 
-mkdir -p "$MODELS_DIR" "$LOG_DIR/jobs" "$HF_HOME" "$HF_HUB_CACHE" "$HF_XET_CACHE" "$(dirname "$MODEL_MANIFEST")"
+if [[ -z "$MODEL_MANIFEST" ]]; then
+  # Earlier standalone runs stored the operator's selection in the data root.
+  MODEL_MANIFEST="$DATA_ROOT/model-download-manifests/candidate-models.tsv"
+  if [[ ! -e "$MODEL_MANIFEST" && ! -L "$MODEL_MANIFEST" ]]; then
+    MODEL_MANIFEST="$(dirname -- "${BASH_SOURCE[0]}")/../config/candidate-models.tsv"
+  fi
+fi
+if [[ ! -f "$MODEL_MANIFEST" || ! -r "$MODEL_MANIFEST" || ! -s "$MODEL_MANIFEST" ]]; then
+  echo "Expected a readable, nonempty candidate manifest at $MODEL_MANIFEST" >&2
+  exit 1
+fi
+if [[ ! "$MAX_PARALLEL" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Candidate download jobs must be a positive integer" >&2
+  exit 1
+fi
+
+mkdir -p "$MODELS_DIR" "$LOG_DIR/jobs" "$HF_HOME" "$HF_HUB_CACHE" "$HF_XET_CACHE"
 LOG_FILE="$LOG_DIR/candidate-model-downloads-$(date -u +%Y%m%dT%H%M%SZ).log"
-ln -sfn "$LOG_FILE" "$LOG_DIR/latest.log"
+ln -sfn "${LOG_FILE##*/}" "$LOG_DIR/latest.log"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
 export HF_HOME HF_HUB_CACHE HF_XET_CACHE HF_HUB_VERBOSITY="${HF_HUB_VERBOSITY:-info}"
@@ -37,34 +53,6 @@ PY
     export HF_TOKEN
     echo "[$(date -Is)] loaded Hugging Face token from $HF_TOKEN_FILE"
   fi
-fi
-
-if [[ ! -s "$MODEL_MANIFEST" ]]; then
-  cat > "$MODEL_MANIFEST" <<'EOF'
-# repo_id<TAB>local_subdir<TAB>purpose
-datalab-to/lift	datalab-to/lift	structured document extraction candidate
-datalab-to/chandra-ocr-2	datalab-to/chandra-ocr-2	document OCR/layout fallback candidate
-PaddlePaddle/PaddleOCR-VL-1.6	PaddlePaddle/PaddleOCR-VL-1.6	hard-case document OCR/VLM fallback
-lightonai/LightOnOCR-2-1B	lightonai/LightOnOCR-2-1B	compact visual OCR/layout fallback
-BAAI/bge-m3	BAAI/bge-m3	neural sparse and multilingual retrieval candidate
-naver/splade-v3	naver/splade-v3	neural sparse retrieval candidate
-colbert-ir/colbertv2.0	colbert-ir/colbertv2.0	late-interaction retrieval baseline
-jinaai/jina-colbert-v2	jinaai/jina-colbert-v2	late-interaction retrieval candidate
-vidore/colqwen2.5-v0.2	vidore/colqwen2.5-v0.2	visual document retrieval candidate
-vidore/colpali-v1.3-hf	vidore/colpali-v1.3-hf	visual document retrieval candidate
-urchade/gliner_large-v2.1	urchade/gliner_large-v2.1	entity span extraction candidate
-fastino/gliner2-large-v1	fastino/gliner2-large-v1	entity span extraction candidate
-knowledgator/gliclass-base-v3.0	knowledgator/gliclass-base-v3.0	flexible evidence classifier candidate
-jackboyla/glirel-large-v0	jackboyla/glirel-large-v0	relation extraction candidate
-numind/NuExtract-1.5-tiny	numind/NuExtract-1.5-tiny	CPU-friendly structured extraction candidate
-numind/NuExtract-2.0-8B	numind/NuExtract-2.0-8B	accuracy-oriented structured extraction candidate
-numind/NuExtract3	numind/NuExtract3	multimodal structured extraction candidate
-cross-encoder/nli-deberta-v3-large	cross-encoder/nli-deberta-v3-large	NLI support-refute-insufficient candidate
-lytang/MiniCheck-Flan-T5-Large	lytang/MiniCheck-Flan-T5-Large	grounded factuality candidate
-bespokelabs/Bespoke-MiniCheck-7B	bespokelabs/Bespoke-MiniCheck-7B	high-value grounded factuality candidate
-answerdotai/ModernBERT-large	answerdotai/ModernBERT-large	encoder classifier candidate
-ahmed-masry/chartgemma	ahmed-masry/chartgemma	chart/table VLM candidate
-EOF
 fi
 
 echo "[$(date -Is)] local inference candidate model download service starting"
@@ -123,21 +111,24 @@ download_model() {
   } > >(sed -u "s|^|[$repo_id] |" | tee -a "$job_log") 2>&1
 }
 
-declare -a pids=()
+declare -A pids=()
 failures=0
 
 wait_for_slot() {
-  if ! wait -n; then
+  local finished_pid status=0
+  wait -n -p finished_pid "${!pids[@]}" 2>/dev/null || status=$?
+  if [[ -z "${finished_pid:-}" ]]; then
+    # Bash can skip already-finished jobs in wait -n. Their statuses are
+    # still available by PID (also used on Bash versions without wait -p).
+    for finished_pid in "${!pids[@]}"; do break; done
+    status=0
+    wait "$finished_pid" || status=$?
+  fi
+  if (( status != 0 )); then
+    echo "Download failed: ${pids[$finished_pid]} (status $status)" >&2
     failures=$((failures + 1))
   fi
-  local live=()
-  local pid
-  for pid in "${pids[@]}"; do
-    if kill -0 "$pid" 2>/dev/null; then
-      live+=("$pid")
-    fi
-  done
-  pids=("${live[@]}")
+  unset 'pids[$finished_pid]'
 }
 
 wait_for_remaining() {
@@ -151,10 +142,10 @@ launch_model() {
   local local_subdir="$2"
   local purpose="$3"
   download_model "$repo_id" "$local_subdir" "$purpose" &
-  pids+=("$!")
+  pids[$!]="$repo_id"
 }
 
-while IFS=$'\t' read -r repo_id local_subdir purpose; do
+while IFS=$'\t' read -r repo_id local_subdir purpose || [[ -n "$repo_id" ]]; do
   [[ -n "${repo_id:-}" ]] || continue
   [[ "$repo_id" =~ ^# ]] && continue
   local_subdir="${local_subdir:-$repo_id}"

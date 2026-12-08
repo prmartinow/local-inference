@@ -128,6 +128,9 @@ The default manifest is `config/candidate-models.tsv`, and the default target is
 `LOCAL_INFERENCE_CANDIDATE_MODEL_MANIFEST`,
 `LOCAL_INFERENCE_CANDIDATE_MODELS_DIR`, and
 `LOCAL_INFERENCE_CANDIDATE_DOWNLOAD_JOBS` for host-specific overrides.
+Standalone runs without a manifest override also honor an existing
+`model-download-manifests/candidate-models.tsv` in the data root for compatibility.
+A missing or empty selected manifest stops the job before any downloads.
 
 ## Checks
 
