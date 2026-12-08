@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 import threading
 import time
@@ -159,6 +160,32 @@ RESOLVED_VL_MODEL_NAME = resolve_model_name(VL_MODEL_DIR, "vl-embedding")
 RESOLVED_VL_GENERATIVE_MODEL_NAME = resolve_model_name(VL_GENERATIVE_MODEL_DIR, "vl-generative")
 
 
+def chat_model_target(requested_model: str | None) -> tuple[Path, str] | None:
+    selector = (requested_model or "").strip().lower().replace("_", "-").removeprefix("qwen/")
+    default_aliases = {
+        "", "default", "local", "chat", "vl", "vl-generate", "vl-generative",
+        RESOLVED_VL_GENERATIVE_MODEL_NAME.lower().replace("_", "-"),
+        VL_GENERATIVE_MODEL_DIR.name.lower().replace("_", "-"),
+    }
+    if selector in default_aliases:
+        return VL_GENERATIVE_MODEL_DIR, RESOLVED_VL_GENERATIVE_MODEL_NAME
+    paths = {
+        "4b": VL_GENERATIVE_4B_MODEL_DIR,
+        "qwen3-vl-4b-instruct": VL_GENERATIVE_4B_MODEL_DIR,
+        "qwen3-vl-4b-instruct-gguf": VL_GENERATIVE_4B_MODEL_DIR,
+        "8b": VL_GENERATIVE_8B_MODEL_DIR,
+        "qwen3-vl-8b-instruct": VL_GENERATIVE_8B_MODEL_DIR,
+        "qwen3-vl-8b-instruct-gguf": DATA_ROOT / "models/Qwen3-VL-8B-Instruct-GGUF",
+        "qwen3.5-4b-gguf": DATA_ROOT / "models/Qwen3.5-4B-GGUF",
+    }
+    path = paths.get(selector)
+    if path is not None:
+        if VL_GENERATIVE_MODEL_DIR.is_file() and path.resolve() == VL_GENERATIVE_MODEL_DIR.parent.resolve():
+            return VL_GENERATIVE_MODEL_DIR, RESOLVED_VL_GENERATIVE_MODEL_NAME
+        return path, resolve_model_name(path, path.name)
+    return None
+
+
 # Hard-coded, permanent rule: 8 cores / 16 threads max per model for optimal 8-channel memory bus utilization
 MAX_MODEL_THREADS = 16
 
@@ -222,7 +249,7 @@ RERANK_MAX_CANDIDATES = env_int_any(("RERANK_MAX_CANDIDATES", "QWEN_RERANK_MAX_C
 RERANK_MAX_CANDIDATE_CHARS = env_int_any(("RERANK_MAX_CANDIDATE_CHARS", "QWEN_RERANK_MAX_CANDIDATE_CHARS"), 2500)
 RERANK_MAX_TOTAL_CANDIDATE_CHARS = env_int_any(("RERANK_MAX_TOTAL_CANDIDATE_CHARS", "QWEN_RERANK_MAX_TOTAL_CANDIDATE_CHARS"), 12000)
 CHAT_MAX_INPUT_CHARS = env_int_any(("CHAT_MAX_INPUT_CHARS", "QWEN_CHAT_MAX_INPUT_CHARS"), 6000)
-CHAT_MAX_NEW_TOKENS = env_int_any(("CHAT_MAX_NEW_TOKENS", "QWEN_CHAT_MAX_NEW_TOKENS"), 64)
+CHAT_MAX_NEW_TOKENS = max(1, env_int_any(("CHAT_MAX_NEW_TOKENS", "QWEN_CHAT_MAX_NEW_TOKENS"), 64))
 # Specialized solver model path (YOLOv8n classifier fine-tuned on the 14
 # reCAPTCHA classes; ddddocr ships its own bundled ONNX in the wheel, no dir).
 RECAPTCHA_MODEL_PATH = Path(
@@ -267,8 +294,8 @@ class ChatCompletionRequest(BaseModel):
     model: str | None = None
     messages: list[dict[str, Any]]
     image_path: str | None = None
-    max_tokens: int | None = None
-    temperature: float | None = None
+    max_tokens: int | None = Field(default=None, gt=0)
+    temperature: float | None = Field(default=None, ge=0)
     response_format: Any | None = None
 
 
@@ -302,6 +329,44 @@ class LoadedModel:
     name: str
     loaded_at: float
     model: Any
+
+
+def messages_with_local_image(messages: list[dict[str, Any]], image: dict[str, Any]) -> list[dict[str, Any]]:
+    patched = list(messages)
+    for index in reversed(range(len(patched))):
+        message = patched[index]
+        if message.get("role") == "user":
+            content = message.get("content")
+            parts = content if isinstance(content, list) else [{"type": "text", "text": content or ""}]
+            patched[index] = {**message, "content": [image, *parts]}
+            return patched
+    raise HTTPException(status_code=400, detail="image_path requires a user message")
+
+
+class GGUFChat:
+    def __init__(self, model: Any, model_dir: Path):
+        self.model = model
+        self.model_dir = model_dir
+        self.image_handler = None
+        self.lock = threading.Lock()
+
+    def create_chat_completion(self, *, messages, image_path: Path | None = None, **kwargs):
+        # Text and vision share the mutable llama context, including its KV cache.
+        with self.lock:
+            if image_path is None:
+                return self.model.create_chat_completion(messages=messages, **kwargs)
+            if self.image_handler is None:
+                projectors = list(self.model_dir.glob("mmproj*.gguf"))
+                if len(projectors) != 1:
+                    raise HTTPException(status_code=400, detail="GGUF image input requires one mmproj file")
+                from llama_cpp.llama_chat_format import MTMDChatHandler
+
+                self.image_handler = MTMDChatHandler(str(projectors[0]), use_gpu=False, verbose=False)
+            import base64
+
+            data = base64.b64encode(image_path.read_bytes()).decode("ascii")
+            image = {"type": "image_url", "image_url": {"url": f"data:application/octet-stream;base64,{data}"}}
+            return self.image_handler(llama=self.model, messages=messages_with_local_image(messages, image), **kwargs)
 
 
 class InferenceMetrics:
@@ -507,48 +572,51 @@ class ModelRegistry:
             self._publish("reranker", RESOLVED_RERANKER_MODEL_NAME, model)
             return model
 
-    def get_vl_generative(self, requested_model: str | None = None):
-        # Returns (model, processor). Stored together under LoadedModel entry.
-        # If model is GGUF, processor will be None and model will be a llama_cpp.Llama instance.
-        req_str = str(requested_model or "")
-        use_8b = "8b" in req_str.lower() or "8B" in req_str
-        key = "vl_generative_8b" if use_8b else "vl_generative_4b"
-        model_dir = VL_GENERATIVE_8B_MODEL_DIR if use_8b else VL_GENERATIVE_4B_MODEL_DIR
-        model_name = "Qwen3-VL-8B-Instruct" if use_8b else RESOLVED_VL_GENERATIVE_MODEL_NAME
-
+    def get_vl_generative(self, model_dir: Path, model_name: str):
+        key = f"vl_generative:{model_dir.resolve()}"
         with self._lock:
             item = self._models.get(key)
             if item is not None:
-                model, processor = item.model
-                return model, processor
+                return item.model
             if not model_dir.exists():
-                model_dir = VL_GENERATIVE_MODEL_DIR
+                raise HTTPException(status_code=503, detail=f"chat model is not installed: {model_name}")
 
-            gguf_files = list(model_dir.glob("*.gguf"))
+            gguf_files = [model_dir] if model_dir.is_file() else list(model_dir.glob("*.gguf"))
             if gguf_files:
                 from llama_cpp import Llama
-                model_file = next((f for f in gguf_files if not f.name.startswith("mmproj")), gguf_files[0])
-                mmproj_file = next((f for f in gguf_files if f.name.startswith("mmproj")), None)
+
+                weights = []
+                for path in gguf_files:
+                    if path.name.startswith("mmproj") or path.suffix != ".gguf":
+                        continue
+                    # llama.cpp opens all shards from the first file.
+                    shard = re.search(r"-(\d{5})-of-\d{5}\.gguf$", path.name)
+                    if shard is None or shard[1] == "00001":
+                        weights.append(path)
+                if len(weights) != 1:
+                    raise RuntimeError(f"select a single GGUF weight file for {model_name}")
                 n_threads_val = env_int_any(
                     ("LOCAL_INFERENCE_GGUF_THREADS", "QWEN_INFERENCE_GGUF_THREADS"),
-                    16
+                    MAX_MODEL_THREADS,
                 )
+                threads = max(1, min(n_threads_val, CPU_THREAD_GUARD["effective_threads"], MAX_MODEL_THREADS))
                 llm = Llama(
-                    model_path=str(model_file),
-                    mmproj=str(mmproj_file) if mmproj_file else None,
+                    model_path=str(weights[0]),
                     n_ctx=8192,
-                    n_threads=min(n_threads_val, MAX_MODEL_THREADS),
+                    n_threads=threads,
+                    n_threads_batch=threads,
                     verbose=False,
                 )
-                self._publish(key, model_name, (llm, None))
-                return llm, None
+                model = GGUFChat(llm, weights[0].parent)
+                self._publish(key, model_name, (model, None))
+                return model, None
 
             from transformers import AutoModelForImageTextToText, AutoProcessor
 
             model = AutoModelForImageTextToText.from_pretrained(
                 str(model_dir),
-                device_map=DEVICE,
-                torch_dtype=torch.bfloat16,
+                device_map=None if DEVICE == "cpu" else DEVICE,
+                dtype=torch.bfloat16,
                 trust_remote_code=True,
             )
             processor = AutoProcessor.from_pretrained(
@@ -1012,9 +1080,9 @@ def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
 
             run_with_guard("embed", "BAAI/bge-m3", caller_from(http_request), 16, 1, 0, do_bge_m3)
             warmed.append("bge-m3")
-        elif selector in {"chat", "vl-generative", "vl-generate", RESOLVED_VL_GENERATIVE_MODEL_NAME.lower().replace("_", "-")}:
+        elif (chat_target := chat_model_target(name)) is not None:
             def do_chat():
-                model, processor = registry.get_vl_generative()
+                model, processor = registry.get_vl_generative(*chat_target)
                 if processor is None:
                     model.create_chat_completion(messages=[{"role": "user", "content": "Reply with OK"}], max_tokens=4)
                     return
@@ -1030,7 +1098,7 @@ def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
                     out = model.generate(**inputs, max_new_tokens=4, do_sample=False)
                 processor.batch_decode(out, skip_special_tokens=True)
 
-            run_with_guard("chat", RESOLVED_VL_GENERATIVE_MODEL_NAME, caller_from(http_request), 48, 1, 0, do_chat)
+            run_with_guard("chat", chat_target[1], caller_from(http_request), 48, 1, 0, do_chat)
             warmed.append("chat")
         elif selector in {"recaptcha", "recaptcha-classifier", "yolo", RESOLVED_RECAPTCHA_MODEL_NAME.lower().replace("_", "-")}:
             def do_recaptcha():
@@ -1176,48 +1244,39 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
             status_code=413,
             detail=f"chat input is {messages_text} chars; max is {CHAT_MAX_INPUT_CHARS}",
         )
-    image_path = request.image_path.strip() if request.image_path else None
+    target = chat_model_target(request.model)
+    if target is None:
+        raise HTTPException(status_code=400, detail=f"unknown chat model: {request.model}")
+    # The only source of image bytes is image_path. Do not pass client-supplied
+    # media references to a multimodal handler that can fetch URLs.
+    for message in request.messages:
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            not isinstance(part, dict) or part.get("type") != "text" for part in content
+        ):
+            raise HTTPException(status_code=400, detail="use image_path for media and text parts for message content")
+    image_path = Path(request.image_path.strip()) if request.image_path and request.image_path.strip() else None
     if image_path:
-        image_path_obj = Path(image_path)
-        if not image_path_obj.is_absolute():
+        if not image_path.is_absolute():
             raise HTTPException(
                 status_code=400,
                 detail="image_path must be an absolute server-side filesystem path",
             )
-        if not image_path_obj.exists():
-            raise HTTPException(status_code=400, detail=f"image_path does not exist: {image_path}")
+        if not image_path.is_file():
+            raise HTTPException(status_code=400, detail=f"image_path is not a file: {image_path}")
+        if not any(message.get("role") == "user" for message in request.messages):
+            raise HTTPException(status_code=400, detail="image_path requires a user message")
     max_new_tokens = min(request.max_tokens or CHAT_MAX_NEW_TOKENS, CHAT_MAX_NEW_TOKENS)
 
     def run_generate() -> dict[str, Any]:
         from PIL import Image
 
-        model, processor = registry.get_vl_generative(requested_model=request.model)
+        model, processor = registry.get_vl_generative(*target)
         if processor is None:
-            if image_path and getattr(model, "chat_handler", None) is None:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Active GGUF model does not have vision projector (mmproj) weights loaded to process images",
-                )
             started = time.time()
-            if image_path:
-                import base64
-                with open(image_path, "rb") as f:
-                    b64_img = base64.b64encode(f.read()).decode("utf-8")
-                messages = []
-                for msg in request.messages:
-                    if msg.get("role") == "user":
-                        content_list = []
-                        if isinstance(msg.get("content"), str):
-                            content_list.append({"type": "text", "text": msg["content"]})
-                        content_list.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_img}"}})
-                        messages.append({"role": "user", "content": content_list})
-                    else:
-                        messages.append(msg)
-            else:
-                messages = request.messages
-
             llama_kwargs: dict[str, Any] = {
-                "messages": messages,
+                "messages": request.messages,
+                "image_path": image_path,
                 "max_tokens": max_new_tokens,
                 "temperature": float(request.temperature) if request.temperature is not None else 0.0,
             }
@@ -1229,7 +1288,7 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
             try:
                 res = model.create_chat_completion(**llama_kwargs)
             except ValueError as exc:
-                if "context window" in str(exc).lower():
+                if "context window" in str(exc).lower() or "exceeds n_ctx" in str(exc).lower():
                     raise HTTPException(status_code=413, detail=str(exc))
                 raise
             elapsed_ms = round((time.time() - started) * 1000, 2)
@@ -1242,7 +1301,7 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
 
             return {
                 "object": "chat.completion",
-                "model": RESOLVED_VL_GENERATIVE_MODEL_NAME,
+                "model": target[1],
                 "elapsed_ms": elapsed_ms,
                 "choices": [
                     {
@@ -1258,38 +1317,24 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
                 },
             }
 
-        content = []
+        chat_messages = request.messages
+        proc_kwargs: dict[str, Any] = {"return_tensors": "pt"}
         if image_path:
-            content.append({"type": "image", "image": Image.open(image_path)})
-        last_user_text = ""
-        for msg in request.messages:
-            if isinstance(msg.get("content"), str):
-                last_user_text = msg["content"]
-        if last_user_text and image_path:
-            # Replace the last user message with a multimodal content block list.
-            patched = []
-            for msg in request.messages:
-                if msg.get("role") == "user" and isinstance(msg.get("content"), str):
-                    patched.append({**msg, "content": [*content, {"type": "text", "text": msg["content"]}]})
-                else:
-                    patched.append(msg)
-            chat_messages = patched
-        else:
-            chat_messages = request.messages
+            with Image.open(image_path) as source:
+                image = source.copy()
+            chat_messages = messages_with_local_image(chat_messages, {"type": "image", "image": image})
+            proc_kwargs["images"] = image
         prompt = processor.apply_chat_template(
             chat_messages,
             add_generation_prompt=True,
             tokenize=False,
         )
-        proc_kwargs: dict[str, Any] = {"text": [prompt], "return_tensors": "pt"}
-        if image_path:
-            proc_kwargs["images"] = Image.open(image_path)
-        inputs = processor(**proc_kwargs).to(model.device)
+        inputs = processor(text=[prompt], **proc_kwargs).to(model.device)
         gen_kwargs: dict[str, Any] = {
             "max_new_tokens": max_new_tokens,
             "do_sample": False,
         }
-        if request.temperature is not None:
+        if request.temperature is not None and request.temperature > 0:
             gen_kwargs["do_sample"] = True
             gen_kwargs["temperature"] = float(request.temperature)
         started = time.time()
@@ -1303,7 +1348,7 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
         completion_tokens = int(new_tokens.shape[0])
         return {
             "object": "chat.completion",
-            "model": RESOLVED_VL_GENERATIVE_MODEL_NAME,
+            "model": target[1],
             "elapsed_ms": elapsed_ms,
             "choices": [
                 {
@@ -1322,7 +1367,7 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
     caller = caller_from(http_request)
     return run_with_guard(
         "chat",
-        RESOLVED_VL_GENERATIVE_MODEL_NAME,
+        target[1],
         caller,
         messages_text,
         1,

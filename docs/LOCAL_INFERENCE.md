@@ -9,12 +9,22 @@
 | Text embeddings | `Qwen/Qwen3-Embedding-8B` | `models/Qwen3-Embedding-8B` |
 | Reranking | `Qwen/Qwen3-Reranker-8B` | `models/Qwen3-Reranker-8B` |
 | VL embeddings | `Qwen/Qwen3-VL-Embedding-8B` | `models/Qwen3-VL-Embedding-8B` |
-| Generative VL chat | `Qwen/Qwen3-VL-8B-Instruct` | `models/Qwen3-VL-8B-Instruct` |
+| Generative chat (systemd default) | `Qwen/Qwen3-VL-8B-Instruct` | `models/Qwen3-VL-8B-Instruct` |
 | reCAPTCHA tile classifier | `DannyLuna/recaptcha-classification-57k` | `models/recaptcha-yolov8n/recaptcha_classification_57k.onnx` |
 | OCR / slider gap | `ddddocr` bundled ONNX | Python wheel cache |
 | Media/document OCR | PaddleOCR 3.7 / PaddleX 3.7 / PaddlePaddle 3.3 | `paddleocr/` cache under `LOCAL_INFERENCE_DATA_ROOT` |
 
-The service reads model paths from `QWEN_*_MODEL_DIR` environment variables. `LOCAL_INFERENCE_DATA_ROOT` defaults to `data` when running directly from the repo; the systemd unit defaults to `%h/.local/share/local-inference`.
+The chat and warmup routes use `VL_GENERATIVE_MODEL_DIR` or its legacy alias
+`QWEN_VL_GENERATIVE_MODEL_DIR` for the configured chat model. Running the API
+directly without either setting defaults to `models/Qwen3-VL-4B-Instruct-GGUF`.
+An explicit `Qwen3-VL-4B-Instruct-GGUF` or `Qwen3-VL-8B-Instruct` selector
+uses the corresponding installed checkpoint. An unknown chat selector returns
+HTTP 400, and a known selector whose model path is absent returns HTTP 503.
+For GGUF image input, supply a local `image_path` and install the matching
+`mmproj*.gguf` alongside the weights. Text requests only need the model weights.
+
+`LOCAL_INFERENCE_DATA_ROOT` defaults to `data` when running directly from the
+repo. The systemd unit defaults to `%h/.local/share/local-inference`.
 
 For RPC deployments, use `/mnt/data/local-inference` as the target data root and
 `/mnt/data/local-inference/models` as the target model root. During migration,
@@ -134,9 +144,17 @@ A missing or empty selected manifest stops the job before any downloads.
 
 ## Checks
 
+From the repository root, use the Python 3.12 inference environment for the
+regression suite. It exercises the API and startup scripts with local fixtures.
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests -v
+for script in scripts/*.sh; do bash -n "$script" || exit 1; done
+```
+
+Inspect the running service with two read-only requests.
+
 ```bash
 curl -fsS http://127.0.0.1:18200/healthz | python3 -m json.tool
 curl -fsS http://127.0.0.1:18200/metrics
-python3 -m py_compile src/local_inference/inference.py
-bash -n scripts/*.sh
 ```

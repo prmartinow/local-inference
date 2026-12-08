@@ -106,7 +106,9 @@ The default candidate manifest is [config/candidate-models.tsv](config/candidate
 
 ## Development Checks
 
+Run these checks from the repository root in the Python 3.12 inference environment.
+
 ```bash
-python3 -m py_compile src/local_inference/inference.py
-bash -n scripts/*.sh
+PYTHONPATH=src python -m unittest discover -s tests -v
+for script in scripts/*.sh; do bash -n "$script" || exit 1; done
 ```
