@@ -1,0 +1,54 @@
+services:
+  inference:
+    image: ${INFERENCE_IMAGE:?Set INFERENCE_IMAGE to the verified repository@sha256 digest}
+    platform: linux/amd64
+    network_mode: host
+    user: "${INFERENCE_UID:-10001}:${INFERENCE_GID:-10001}"
+    cpuset: "${INFERENCE_CPUSET:?Set INFERENCE_CPUSET to the approved host CPU set}"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 10m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    shm_size: 1g
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=1g
+      - /data/tmp:rw,nosuid,nodev,mode=1777,size=64m
+    env_file:
+      - ./runtime.env
+    environment:
+      LOCAL_INFERENCE_HOST: "127.0.0.1"
+      LOCAL_INFERENCE_PORT: "${INFERENCE_PORT:-18200}"
+    volumes:
+      - type: bind
+        source: ${INFERENCE_MODELS:?Set INFERENCE_MODELS to the host weights directory}
+        target: /data/models
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${INFERENCE_CACHE:?Set INFERENCE_CACHE to the host inference cache directory}
+        target: /data/cache
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${INFERENCE_STATE:?Set INFERENCE_STATE to the host inference state directory}
+        target: /data/state
+        bind:
+          create_host_path: false
+    healthcheck:
+      test:
+        - CMD
+        - /opt/inference-venv/bin/python
+        - -c
+        - >-
+          import json, os, pathlib, urllib.request;
+          port = os.environ["LOCAL_INFERENCE_PORT"];
+          response = urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3);
+          health = json.load(response);
+          assert health["ok"] is True and health["release"] == pathlib.Path("/app/RELEASE").read_text().strip()
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s

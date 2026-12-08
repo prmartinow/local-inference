@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!container/build.lock
+!container/ddddocr.sha256
+!container/runtime.lock
+!scripts/run_inference_service.sh
+!scripts/run_with_cpu_thread_guard.sh
+!src/local_inference/__init__.py
+!src/local_inference/inference.py
+!src/local_inference/model_identity.py

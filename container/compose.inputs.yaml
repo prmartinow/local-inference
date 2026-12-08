@@ -1,0 +1,10 @@
+# Add this overlay for clients that send an absolute server-side file path.
+services:
+  inference:
+    volumes:
+      - type: bind
+        source: ${INFERENCE_INPUTS:?Set INFERENCE_INPUTS to the shared absolute client media path}
+        target: ${INFERENCE_INPUTS:?Set INFERENCE_INPUTS to the shared absolute client media path}
+        read_only: true
+        bind:
+          create_host_path: false

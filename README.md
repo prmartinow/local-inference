@@ -65,6 +65,8 @@ as production benchmarks.
 
 ## Install
 
+For an image pinned by digest, see the [standalone container runbook](docs/CONTAINER.md).
+
 ```bash
 mkdir -p ~/.config/systemd/user ~/.config/local-inference
 cp systemd/user/local-inference*.service ~/.config/systemd/user/
