@@ -162,3 +162,9 @@ Inspect the running service with two read-only requests.
 curl -fsS http://127.0.0.1:18200/healthz | python3 -m json.tool
 curl -fsS http://127.0.0.1:18200/metrics
 ```
+
+## Embedding identity
+
+The `text` and `vl` selectors follow deployment defaults. The explicit supported BGE and Qwen IDs resolve to the requested artifact or return an unavailable-model error. Different aliases for a loaded directory share one model instance. `/healthz` reports the release ID and the selected artifact path and content revision after model load. A GGUF vision projector appears after its first successful use.
+
+Both `POST /embed` and `POST /v1/embeddings` return an `embedding_contract` with the vector-space `id`, model, content revision, tokenizer fingerprint, pooling, prompt policy, output dimensions, normalization and runtime settings. The service hashes the model and preprocessing files once on cold load. The request's effective `input_prompt_hash` is separate because document and query prompts can intentionally differ. Persistent consumers must pin both the space ID and their role's prompt hash, and verify the actual returned vector length. If the contract is unavailable, persistent consumers cannot verify compatibility. A change to an encoder or its settings requires a validated migration before an existing index can use it.

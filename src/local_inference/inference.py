@@ -661,7 +661,7 @@ class ModelRegistry:
                 trust_remote_code=True,
                 max_length=DEFAULT_MAX_LENGTH,
             )
-            self._publish("reranker", RESOLVED_RERANKER_MODEL_NAME, model)
+            self._publish("reranker", RESOLVED_RERANKER_MODEL_NAME, model, artifact_info(RERANKER_MODEL_DIR))
             return model
 
     def get_vl_generative(self, model_dir: Path, model_name: str):

@@ -1,0 +1,14 @@
+[
+  ["How can I restore a database after accidental deletion?", "A database recovery procedure restores the previous backup and replays its write-ahead log to a selected timestamp."],
+  ["Why does the train slow down on wet rails?", "Moisture reduces adhesion between steel wheels and rails, increasing braking distance on the railway."],
+  ["How do bakers tell whether sourdough has risen?", "During fermentation, a sourdough starter produces gas. Bakers watch dough volume and texture to judge proofing."],
+  ["How should damaged lithium cells be stored?", "A damaged lithium battery needs isolation from heat and combustible material before delivery to an appropriate collection point."],
+  ["What lets a compiler reuse its previous work?", "Incremental compilation keeps dependency information and cached intermediate artifacts so unchanged code can skip rebuilding."],
+  ["How do I stop duplicate deliveries during retries?", "Message consumers persist idempotency keys alongside successful transactions, allowing repeat deliveries to reuse the recorded result."],
+  ["Why do the leaves turn yellow in alkaline soil?", "Plants can develop iron chlorosis when high soil pH limits uptake of otherwise abundant iron."],
+  ["When should a baker add steam?", "Steam in the first part of baking delays crust formation and allows the loaf to expand."],
+  ["What should I measure for search relevance?", "Information retrieval evaluations compare ranked results to human relevance judgments using normalized discounted cumulative gain and recall."],
+  ["How do railway signals keep trains apart?", "Railway signaling divides track into protected blocks and reserves each section before another train may enter."],
+  ["Can database changes run while an index is built?", "Concurrent index creation tracks writes made by active transactions and validates index entries before making the index available."],
+  ["Why can a tire lose pressure during winter?", "Cooling the gas in a tire lowers its pressure even when the sealed tire has lost no air."]
+]
