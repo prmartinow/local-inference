@@ -23,6 +23,8 @@ addition to the transformer stack. Media/document OCR uses PaddleOCR,
 PaddleX, and PaddlePaddle inside this same model-serving boundary; application
 workers call `POST /media/ocr` instead of installing PaddleOCR themselves.
 
+The memory-serving target provides the Nemotron embedding model, Hindsight cross-encoder and System One decision model to RPC and its dedicated Baomu guest. [Memory serving and service ownership](docs/MEMORY_SERVING.md)
+
 ## API
 
 Default bind: `127.0.0.1:18200`

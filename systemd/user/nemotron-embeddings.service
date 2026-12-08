@@ -1,0 +1,14 @@
+[Unit]
+Description=Local Nemotron embeddings adapter
+Requires=nemotron-llama.service
+After=nemotron-llama.service
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/local-inference/memory.env
+ExecStart=%h/.local/share/local-inference-deploy/current/scripts/run_memory_service.sh embeddings
+ExecStartPost=/bin/sh -ec 'for i in $(seq 1 60); do /usr/bin/curl -fsS --max-time 2 http://127.0.0.1:18207/health >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
+TimeoutStartSec=75
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=default.target

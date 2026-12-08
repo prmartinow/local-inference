@@ -1,0 +1,10 @@
+[Unit]
+Description=Local Nemotron CPU embedding runtime
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/local-inference/memory.env
+ExecStart=%h/.local/share/local-inference-deploy/current/scripts/run_memory_service.sh llama
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=default.target

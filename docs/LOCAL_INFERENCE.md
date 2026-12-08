@@ -65,6 +65,10 @@ POST /slide_gap
 
 `/healthz` reports model paths, loaded-model inventory, CPU thread guard state, and per-operation guardrails. `/metrics` exposes Prometheus-format request, duration, queue-wait, and guardrail gauges with `local_inference_*` metric names.
 
+Each operation admits work in FIFO order before assigning a model thread. Full queues return HTTP 429. Disconnecting while queued frees the waiting position. Once native execution starts, the operation retains its slot until the worker finishes.
+
+`local_inference_admission_wait_seconds` and `local_inference_execution_seconds` are Prometheus histograms grouped by operation and workload (`interactive`, `batch` or `warmup`). Admission includes rejected and abandoned attempts. Execution covers submitted work, including cold loads. `local_inference_input_count` measures submitted embedding inputs and `local_inference_batch_size` records the requested encoder minibatch size. To track individual service names in the existing caller-labeled metrics, set `LOCAL_INFERENCE_METRIC_CALLERS` to a comma-separated allowlist. Other values are grouped under `other`.
+
 ## Slow-Model Contract
 
 Slow transformer lanes do not timeout while queued:

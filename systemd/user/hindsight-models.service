@@ -1,0 +1,19 @@
+[Unit]
+Description=Local Hindsight decision and retrieval models
+After=network.target
+
+[Service]
+Type=exec
+Environment=HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
+Environment=OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1
+EnvironmentFile=%h/.config/local-inference/memory.env
+EnvironmentFile=%h/.config/local-inference/decision.env
+ExecStart=%h/.local/share/local-inference-deploy/current/scripts/run_memory_service.sh decision
+ExecStartPost=%h/.local/share/local-inference-deploy/current/scripts/run_memory_service.sh decision-ready
+TimeoutStartSec=120
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+UMask=0077
+[Install]
+WantedBy=default.target

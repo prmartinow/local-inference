@@ -1,0 +1,4 @@
+ce12180edeec1a17b97f874f95d58e49cc04e7a113bc38e573f8802a467dee56  hs-decide-1-flash-75ac8fbc27d2/model.safetensors
+4a3b0d9a505dd9fe810bfa411e23a45c33d6c6d5801e1b680f390edea7db2782  hs-rerank-1-927f5be31280/model.safetensors
+b895e633a8eb6fab7ddf2281419f80c42b09f9c6566bff7b709da82595611fd4  hs-embed-1-3164caa4db95/model.safetensors
+604ea36c087b51abd3e76f537fd2f302d3f154d0665332d644a3c06fb1102938  nemotron-3.5-embed-1b-q8-2629508ae2ba/Nemotron-3.5-Embed-1B-Q8_0.gguf

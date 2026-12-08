@@ -1,0 +1,7 @@
+[Unit]
+Description=Shared local inference for memory clients
+Wants=hindsight-models.service nemotron-embeddings.service nemotron-llama.service
+After=hindsight-models.service nemotron-embeddings.service nemotron-llama.service
+
+[Install]
+WantedBy=default.target

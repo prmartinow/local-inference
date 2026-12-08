@@ -1,5 +1,6 @@
 import asyncio
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -43,7 +44,7 @@ class ChatModelTests(unittest.TestCase):
         request = inference.ChatCompletionRequest(
             model=model, messages=messages if messages is not None else self.messages, **options
         )
-        return inference.openai_chat_completions(request, None)
+        return asyncio.run(inference.openai_chat_completions(request, None))
 
     def test_configured_and_explicit_models_have_distinct_weights_and_labels(self):
         self.assertEqual(self.chat()["model"], self.default.name)
@@ -51,7 +52,7 @@ class ChatModelTests(unittest.TestCase):
         self.assertEqual(self.chat(self.default.name)["model"], self.default.name)
         self.assertEqual(self.llama.call_count, 1)
         self.assertEqual(self.llama.call_args.kwargs["model_path"], str(self.default / "weights.gguf"))
-        inference.warmup(inference.WarmupRequest(models=["Qwen/Qwen3-VL-4B-Instruct"]), None)
+        asyncio.run(inference.warmup(inference.WarmupRequest(models=["Qwen/Qwen3-VL-4B-Instruct"]), None))
         self.assertEqual(self.chat("4b")["model"], self.vision.name)
         self.assertEqual(self.llama.call_count, 2)
         kwargs = self.llama.call_args.kwargs
@@ -72,6 +73,40 @@ class ChatModelTests(unittest.TestCase):
             self.assertEqual(self.chat("4b")["model"], weight.stem)
             self.llama.assert_called_once()
             self.assertEqual(set(inference.registry.loaded()), {weight.stem})
+
+    def test_retirement_blocks_chat_and_warmup_including_aliases_and_default(self):
+        retired = {self.default.resolve(), self.vision.resolve()}
+        with patch.object(inference, "DISABLED_CHAT_MODEL_DIRS", retired):
+            for name in (None, "chat", self.default.name, "4b", "Qwen/Qwen3-VL-4B-Instruct"):
+                with self.subTest(model=name):
+                    with self.assertRaises(HTTPException) as chat_error:
+                        self.chat(name)
+                    self.assertEqual(chat_error.exception.status_code, 400)
+                    with self.assertRaises(HTTPException) as warmup_error:
+                        asyncio.run(inference.warmup(inference.WarmupRequest(models=[name or "default"]), None))
+                    self.assertEqual(warmup_error.exception.status_code, 400)
+            health = inference.health_snapshot()
+            self.assertEqual(health["disabled_chat_model_dirs"], sorted([self.default.name, self.vision.name]))
+            self.assertIsNone(health["model_paths"]["vl_generative"])
+            self.assertEqual(inference.chat_model_target("8b")[0], self.eight)
+            self.llama.assert_not_called()
+        with patch.multiple(inference, VL_GENERATIVE_MODEL_DIR=None, RESOLVED_VL_GENERATIVE_MODEL_NAME=None):
+            self.assertIsNone(inference.chat_model_target(None))
+            self.assertEqual(inference.chat_model_target("8b")[0], self.eight)
+
+    def test_explicit_empty_default_overrides_legacy_env(self):
+        env = {**os.environ, "VL_GENERATIVE_MODEL_DIR": "", "QWEN_VL_GENERATIVE_MODEL_DIR": str(self.vision)}
+        subprocess.run(
+            [sys.executable, "-c", "from local_inference import inference as i; "
+             "assert i.VL_GENERATIVE_MODEL_DIR is None and i.chat_model_target(None) is None"],
+            env=env, check=True,
+        )
+
+    def test_retired_directory_owns_gguf_symlinks_into_shared_cache(self):
+        link = self.vision / "from-cache.gguf"
+        link.symlink_to(self.default / "weights.gguf")
+        with patch.multiple(inference, DISABLED_CHAT_MODEL_DIRS={self.vision}, VL_GENERATIVE_MODEL_DIR=link):
+            self.assertIsNone(inference.chat_model_target(None))
 
     def test_nonpositive_generation_limit_is_rejected_before_loading_weights(self):
         async def submit_requests():
@@ -137,6 +172,9 @@ class ChatModelTests(unittest.TestCase):
             self.assertFalse(handler.use_gpu)
             self.assertIsNone(handler.mtmd_ctx)
             self.assertEqual(handler.clip_model_path, str(self.vision / "mmproj-test.gguf"))
+            artifact = inference.registry.loaded()[self.vision.name]["artifact"]
+            self.assertEqual(artifact["projector"]["path"], handler.clip_model_path)
+            self.assertRegex(artifact["projector"]["revision"], "^sha256:[0-9a-f]{64}$")
             vision_messages = vision.call_args.kwargs["messages"]
             self.assertEqual(vision_messages[:2], messages[:2])
             self.assertEqual(vision_messages[2]["content"][1:], messages[2]["content"])

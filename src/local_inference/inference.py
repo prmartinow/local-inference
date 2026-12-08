@@ -7,8 +7,11 @@ import re
 import sys
 import threading
 import time
+from bisect import bisect_left
 from collections import defaultdict
-from contextlib import contextmanager, suppress
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +20,8 @@ import numpy as np
 import torch
 from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, Field
+
+from local_inference.model_identity import artifact_info, embedding_contract, encoder_settings
 
 
 def trim_process_memory() -> None:
@@ -112,12 +117,15 @@ VL_MODEL_DIR = Path(
 # text-generating VLM separate from the SentenceTransformer VL embedding path.
 VL_GENERATIVE_8B_MODEL_DIR = DATA_ROOT / "models/Qwen3-VL-8B-Instruct"
 VL_GENERATIVE_4B_MODEL_DIR = DATA_ROOT / "models/Qwen3-VL-4B-Instruct-GGUF"
-VL_GENERATIVE_MODEL_DIR = Path(
-    env_str_any(
-        ("VL_GENERATIVE_MODEL_DIR", "QWEN_VL_GENERATIVE_MODEL_DIR"),
-        str(VL_GENERATIVE_4B_MODEL_DIR),
-    )
+_default_chat_path = env_str_any(
+    ("VL_GENERATIVE_MODEL_DIR", "QWEN_VL_GENERATIVE_MODEL_DIR"), str(VL_GENERATIVE_4B_MODEL_DIR)
 )
+VL_GENERATIVE_MODEL_DIR = Path(_default_chat_path) if _default_chat_path else None
+DISABLED_CHAT_MODEL_DIRS = {
+    (DATA_ROOT / "models" / name.strip()).resolve()
+    for name in os.environ.get("LOCAL_INFERENCE_DISABLED_CHAT_MODEL_DIRS", "").split(",")
+    if name.strip()
+}
 BGE_M3_MODEL_DIR = Path(
     env_str_any(
         ("BGE_M3_MODEL_DIR", "BAAI_BGE_M3_MODEL_DIR"),
@@ -157,18 +165,17 @@ def resolve_model_name(model_path: Path, fallback: str) -> str:
 RESOLVED_TEXT_MODEL_NAME = resolve_model_name(TEXT_MODEL_DIR, "text-embedding")
 RESOLVED_RERANKER_MODEL_NAME = resolve_model_name(RERANKER_MODEL_DIR, "reranker")
 RESOLVED_VL_MODEL_NAME = resolve_model_name(VL_MODEL_DIR, "vl-embedding")
-RESOLVED_VL_GENERATIVE_MODEL_NAME = resolve_model_name(VL_GENERATIVE_MODEL_DIR, "vl-generative")
+RESOLVED_VL_GENERATIVE_MODEL_NAME = (
+    resolve_model_name(VL_GENERATIVE_MODEL_DIR, "vl-generative") if VL_GENERATIVE_MODEL_DIR else None
+)
 
 
 def chat_model_target(requested_model: str | None) -> tuple[Path, str] | None:
     selector = (requested_model or "").strip().lower().replace("_", "-").removeprefix("qwen/")
-    default_aliases = {
-        "", "default", "local", "chat", "vl", "vl-generate", "vl-generative",
-        RESOLVED_VL_GENERATIVE_MODEL_NAME.lower().replace("_", "-"),
-        VL_GENERATIVE_MODEL_DIR.name.lower().replace("_", "-"),
-    }
-    if selector in default_aliases:
-        return VL_GENERATIVE_MODEL_DIR, RESOLVED_VL_GENERATIVE_MODEL_NAME
+    default_aliases = {"", "default", "local", "chat", "vl", "vl-generate", "vl-generative"}
+    if VL_GENERATIVE_MODEL_DIR and RESOLVED_VL_GENERATIVE_MODEL_NAME:
+        default_aliases.add(VL_GENERATIVE_MODEL_DIR.name.lower().replace("_", "-"))
+        default_aliases.add(RESOLVED_VL_GENERATIVE_MODEL_NAME.lower().replace("_", "-"))
     paths = {
         "4b": VL_GENERATIVE_4B_MODEL_DIR,
         "qwen3-vl-4b-instruct": VL_GENERATIVE_4B_MODEL_DIR,
@@ -178,9 +185,17 @@ def chat_model_target(requested_model: str | None) -> tuple[Path, str] | None:
         "qwen3-vl-8b-instruct-gguf": DATA_ROOT / "models/Qwen3-VL-8B-Instruct-GGUF",
         "qwen3.5-4b-gguf": DATA_ROOT / "models/Qwen3.5-4B-GGUF",
     }
-    path = paths.get(selector)
+    path = VL_GENERATIVE_MODEL_DIR if selector in default_aliases else paths.get(selector)
     if path is not None:
-        if VL_GENERATIVE_MODEL_DIR.is_file() and path.resolve() == VL_GENERATIVE_MODEL_DIR.parent.resolve():
+        resolved = path.resolve()
+        # A specific GGUF may be a symlink into a shared artifact cache.
+        if (resolved in DISABLED_CHAT_MODEL_DIRS or resolved.parent in DISABLED_CHAT_MODEL_DIRS
+                or path.parent.resolve() in DISABLED_CHAT_MODEL_DIRS):
+            return None
+        if VL_GENERATIVE_MODEL_DIR and RESOLVED_VL_GENERATIVE_MODEL_NAME and (
+            path == VL_GENERATIVE_MODEL_DIR
+            or (VL_GENERATIVE_MODEL_DIR.is_file() and resolved == VL_GENERATIVE_MODEL_DIR.parent.resolve())
+        ):
             return VL_GENERATIVE_MODEL_DIR, RESOLVED_VL_GENERATIVE_MODEL_NAME
         return path, resolve_model_name(path, path.name)
     return None
@@ -329,6 +344,7 @@ class LoadedModel:
     name: str
     loaded_at: float
     model: Any
+    artifact: dict | None = None
 
 
 def messages_with_local_image(messages: list[dict[str, Any]], image: dict[str, Any]) -> list[dict[str, Any]]:
@@ -344,10 +360,12 @@ def messages_with_local_image(messages: list[dict[str, Any]], image: dict[str, A
 
 
 class GGUFChat:
-    def __init__(self, model: Any, model_dir: Path):
+    def __init__(self, model: Any, model_dir: Path, record_projector):
         self.model = model
         self.model_dir = model_dir
         self.image_handler = None
+        self.projector_path = None
+        self.record_projector = record_projector
         self.lock = threading.Lock()
 
     def create_chat_completion(self, *, messages, image_path: Path | None = None, **kwargs):
@@ -361,15 +379,23 @@ class GGUFChat:
                     raise HTTPException(status_code=400, detail="GGUF image input requires one mmproj file")
                 from llama_cpp.llama_chat_format import MTMDChatHandler
 
-                self.image_handler = MTMDChatHandler(str(projectors[0]), use_gpu=False, verbose=False)
+                self.projector_path = projectors[0].resolve()
+                self.image_handler = MTMDChatHandler(str(self.projector_path), use_gpu=False, verbose=False)
             import base64
 
             data = base64.b64encode(image_path.read_bytes()).decode("ascii")
             image = {"type": "image_url", "image_url": {"url": f"data:application/octet-stream;base64,{data}"}}
-            return self.image_handler(llama=self.model, messages=messages_with_local_image(messages, image), **kwargs)
+            response = self.image_handler(llama=self.model, messages=messages_with_local_image(messages, image), **kwargs)
+            if self.record_projector is not None:
+                self.record_projector(artifact_info(self.projector_path))
+                self.record_projector = None
+            return response
 
 
 class InferenceMetrics:
+    # Keep both quick interactive operations and long CPU jobs distinguishable.
+    LATENCY_BUCKETS = (0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 1800)
+
     def __init__(self) -> None:
         self.started_at = time.time()
         self._lock = threading.Lock()
@@ -377,6 +403,7 @@ class InferenceMetrics:
         self._observations: dict[tuple[str, tuple[tuple[str, str], ...]], dict[str, float]] = defaultdict(
             lambda: {"count": 0.0, "sum": 0.0, "max": 0.0}
         )
+        self._histograms = {}
 
     def _labels(self, labels: dict[str, Any] | None = None) -> tuple[tuple[str, str], ...]:
         return tuple(sorted((str(key), str(value)) for key, value in (labels or {}).items()))
@@ -391,6 +418,16 @@ class InferenceMetrics:
             item["count"] += 1
             item["sum"] += float(value)
             item["max"] = max(item["max"], float(value))
+
+    def observe_latency(self, name: str, seconds: float, operation: str, workload: str) -> None:
+        # Both dimensions are determined by the server, never arbitrary header values.
+        with self._lock:
+            key = (name, operation, workload)
+            if key not in self._histograms:
+                self._histograms[key] = ([0] * (len(self.LATENCY_BUCKETS) + 1), 0.0)
+            buckets, total = self._histograms[key]
+            buckets[bisect_left(self.LATENCY_BUCKETS, seconds)] += 1
+            self._histograms[key] = buckets, total + seconds
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -419,6 +456,19 @@ class InferenceMetrics:
                 lines.append(f"{name}_count{label_text} {values['count']}")
                 lines.append(f"{name}_sum{label_text} {values['sum']}")
                 lines.append(f"{name}_max{label_text} {values['max']}")
+            previous = None
+            for (name, operation, workload), (buckets, total) in sorted(self._histograms.items()):
+                if name != previous:
+                    lines.append(f"# TYPE {name} histogram")
+                    previous = name
+                labels = {"operation": operation, "workload": workload}
+                count = 0
+                for upper, increment in zip((*self.LATENCY_BUCKETS, "+Inf"), buckets):
+                    count += increment
+                    bucket_labels = format_labels({**labels, "le": str(upper)})
+                    lines.append(f"{name}_bucket{bucket_labels} {count}")
+                lines.append(f"{name}_count{format_labels(labels)} {count}")
+                lines.append(f"{name}_sum{format_labels(labels)} {total}")
         lines.extend(
             [
                 "# HELP local_inference_guardrail_active Active requests inside each guardrail.",
@@ -441,48 +491,73 @@ class Guardrail:
         self.concurrency = max(1, concurrency)
         self.queue_limit = max(0, queue_limit)
         self.queue_timeout = None if queue_timeout is None else max(0.0, queue_timeout)
-        self._condition = threading.Condition()
-        self._waiting = 0
-        self._active = 0
+        # Admission and release run on the ASGI loop. Diagnostics may snapshot
+        # state from another thread. Never await while holding this lock.
+        self._lock = threading.Lock()
+        self._waiting: dict[asyncio.Future, tuple[int, dict]] = {}
         self._active_requests: dict[int, dict[str, Any]] = {}
         self._next_request_id = 0
+        # Executors start threads lazily. Waiting requests own no thread, and
+        # dispatch in one operation cannot consume another operation's workers.
+        self.executor = ThreadPoolExecutor(max_workers=self.concurrency, thread_name_prefix=f"inference-{name}")
 
-    @contextmanager
-    def slot(self, metadata: dict[str, Any] | None = None):
-        queued_at = time.monotonic()
-        with self._condition:
-            if self._active >= self.concurrency:
-                if self._waiting >= self.queue_limit:
-                    raise HTTPException(status_code=429, detail=f"{self.name} queue is full")
-                self._waiting += 1
-                try:
-                    if not self._condition.wait_for(lambda: self._active < self.concurrency, self.queue_timeout):
-                        raise HTTPException(status_code=503, detail=f"{self.name} queue wait timed out")
-                finally:
-                    self._waiting -= 1
-            wait_seconds = time.monotonic() - queued_at
+    def _activate(self, request_id: int, metadata: dict) -> None:
+        started = time.time()
+        self._active_requests[request_id] = {
+            "request_id": request_id, "operation": self.name, "started_at": started,
+            "started_at_iso": utc_timestamp(started), **metadata,
+        }
+
+    async def acquire(self, metadata: dict, request: Request | None = None) -> int:
+        if request is not None and await request.is_disconnected():
+            raise HTTPException(status_code=499, detail="Client disconnected before admission")
+        with self._lock:
             self._next_request_id += 1
             request_id = self._next_request_id
-            started_at = time.time()
-            self._active_requests[request_id] = {
-                "request_id": request_id,
-                "operation": self.name,
-                "started_at": started_at,
-                "started_at_iso": utc_timestamp(started_at),
-                **json_safe(metadata or {}),
-            }
-            self._active += 1
+            if len(self._active_requests) < self.concurrency:
+                self._activate(request_id, metadata)
+                return request_id
+            if len(self._waiting) >= self.queue_limit:
+                raise HTTPException(status_code=429, detail=f"{self.name} queue is full")
+            ticket = asyncio.get_running_loop().create_future()
+            self._waiting[ticket] = (request_id, metadata)
+
+        # FastAPI has already consumed the complete body. A client disconnects
+        # through ASGI receive; Uvicorn need not cancel the endpoint coroutine.
+        disconnect = asyncio.create_task(wait_for_disconnect(request)) if request is not None else None
         try:
-            yield wait_seconds
+            watched = {ticket, disconnect} if disconnect is not None else {ticket}
+            done, _ = await asyncio.wait(watched, timeout=self.queue_timeout, return_when=asyncio.FIRST_COMPLETED)
+            if disconnect is not None and disconnect in done:
+                disconnect.result()
+                raise HTTPException(status_code=499, detail="Client disconnected while queued")
+            if ticket not in done:
+                raise HTTPException(status_code=503, detail=f"{self.name} queue wait timed out")
+            return request_id
+        except BaseException:
+            with self._lock:
+                if self._waiting.pop(ticket, None) is None:
+                    # A release reserved this slot just as cancellation arrived.
+                    self._release_locked(request_id)
+            raise
         finally:
-            with self._condition:
-                self._active -= 1
-                self._active_requests.pop(request_id, None)
-                self._condition.notify()
+            if disconnect is not None:
+                disconnect.cancel()
+
+    def _release_locked(self, request_id: int) -> None:
+        del self._active_requests[request_id]
+        if self._waiting:
+            ticket = next(iter(self._waiting))
+            self._activate(*self._waiting.pop(ticket))
+            ticket.set_result(None)
+
+    def release(self, request_id: int) -> None:
+        with self._lock:
+            self._release_locked(request_id)
 
     def snapshot(self) -> dict[str, Any]:
         now = time.time()
-        with self._condition:
+        with self._lock:
             active_requests = []
             for request in self._active_requests.values():
                 started_at = float(request.get("started_at") or now)
@@ -496,10 +571,17 @@ class Guardrail:
                 "concurrency": self.concurrency,
                 "queue_limit": self.queue_limit,
                 "queue_timeout_seconds": self.queue_timeout,
-                "waiting": self._waiting,
-                "active": self._active,
+                "waiting": len(self._waiting),
+                "active": len(self._active_requests),
                 "active_requests": active_requests,
             }
+
+
+async def wait_for_disconnect(request: Request) -> None:
+    while True:
+        message = await request.receive()
+        if message["type"] == "http.disconnect":
+            return
 
 
 class ModelRegistry:
@@ -509,27 +591,34 @@ class ModelRegistry:
         self._models_lock = threading.Lock()
         self._models: dict[str, LoadedModel] = {}
 
-    def _publish(self, key: str, name: str, model: Any) -> None:
+    def _publish(self, key: str, name: str, model: Any, artifact: dict | None = None) -> None:
         with self._models_lock:
-            self._models[key] = LoadedModel(name=name, loaded_at=time.time(), model=model)
+            self._models[key] = LoadedModel(name=name, loaded_at=time.time(), model=model, artifact=artifact)
 
     def loaded(self) -> dict[str, Any]:
         with self._models_lock:
             return {
                 item.name: {
                     "loaded_at": item.loaded_at,
+                    "artifact": item.artifact,
                     "loaded_for_seconds": round(time.time() - item.loaded_at, 2),
                 }
                 for item in self._models.values()
             }
 
+    def embedding_artifact(self, path: Path):
+        with self._models_lock:
+            item = self._models.get(f"embedding:{path.resolve()}")
+            return item.artifact if item else None
+
     def get_sentence_transformer(self, name: str, path: Path):
+        key = f"embedding:{path.resolve()}"
         with self._lock:
-            item = self._models.get(name)
+            item = self._models.get(key)
             if item is not None:
                 return item.model
             if not path.exists():
-                raise RuntimeError(f"model path does not exist: {path}")
+                raise HTTPException(status_code=503, detail=f"embedding model is not installed: {path.name}")
 
             from sentence_transformers import SentenceTransformer
 
@@ -548,7 +637,10 @@ class ModelRegistry:
                 resolved_name = "BAAI/bge-m3"
             else:
                 resolved_name = RESOLVED_TEXT_MODEL_NAME
-            self._publish(name, resolved_name, model)
+            if name == "qwen-text":
+                resolved_name = "Qwen/Qwen3-Embedding-8B"
+            artifact = {**artifact_info(path), **encoder_settings(model), "model": resolved_name}
+            self._publish(key, resolved_name, model, artifact)
             return model
 
     def get_cross_encoder(self):
@@ -607,8 +699,13 @@ class ModelRegistry:
                     n_threads_batch=threads,
                     verbose=False,
                 )
-                model = GGUFChat(llm, weights[0].parent)
-                self._publish(key, model_name, (model, None))
+                def record_projector(projector):
+                    with self._models_lock:
+                        item = self._models[key]
+                        item.artifact = {**item.artifact, "projector": projector}
+
+                model = GGUFChat(llm, weights[0].parent, record_projector)
+                self._publish(key, model_name, (model, None), artifact_info(weights[0]))
                 return model, None
 
             from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -623,7 +720,7 @@ class ModelRegistry:
                 str(model_dir),
                 trust_remote_code=True,
             )
-            self._publish(key, model_name, (model, processor))
+            self._publish(key, model_name, (model, processor), artifact_info(model_dir))
             return model, processor
 
     def get_recaptcha_classifier(self):
@@ -723,7 +820,7 @@ def format_labels(labels: dict[str, Any]) -> str:
         return ""
     parts = []
     for key, value in sorted(labels.items()):
-        safe_value = str(value).replace("\\", "\\\\").replace('"', '\\"')
+        safe_value = str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
         parts.append(f'{key}="{safe_value}"')
     return "{" + ",".join(parts) + "}"
 
@@ -735,7 +832,18 @@ def utc_timestamp(value: float | None = None) -> str:
 def caller_from(request: Request | None) -> str:
     if request is None:
         return "internal"
-    return request.headers.get("x-caller") or request.headers.get("user-agent", "unknown").split(" ", 1)[0][:60]
+    return (request.headers.get("x-caller") or request.headers.get("user-agent", "unknown").split(" ", 1)[0])[:120]
+
+
+METRIC_CALLERS = frozenset(
+    name.strip() for name in os.environ.get(
+        "LOCAL_INFERENCE_METRIC_CALLERS", "internal,repo-analysis,web-osint,hindsight,baomu,rpc-restart-audit,unknown"
+    ).split(",") if name.strip()
+)
+
+
+def metric_caller(caller: str) -> str:
+    return caller if caller in METRIC_CALLERS else "other"
 
 
 def request_metadata_from_headers(request: Request | None) -> dict[str, str]:
@@ -830,32 +938,42 @@ def validate_rerank_request(request: RerankRequest) -> None:
 
 
 def _embedding_target(model_name: str) -> tuple[str, Path, str]:
-    normalized = model_name.lower().replace("_", "-")
-    if normalized in {
-        "text",
-        "qwen3-embedding-8b",
-        "qwen/qwen3-embedding-8b",
-        "text-embedding",
-        RESOLVED_TEXT_MODEL_NAME.lower().replace("_", "-"),
-    }:
+    target = embedding_target_if_known(model_name)
+    if target is None:
+        raise HTTPException(status_code=400, detail=f"unknown embedding model selector: {model_name}")
+    return target
+
+
+def embedding_target_if_known(model_name: str) -> tuple[str, Path, str] | None:
+    normalized = model_name.strip().lower().replace("_", "-")
+    if normalized in {"text", "text-embedding", "embedding"}:
         return "text", TEXT_MODEL_DIR, RESOLVED_TEXT_MODEL_NAME
-    if normalized in {
-        "vl",
-        "vl-image",
-        "qwen3-vl-embedding-8b",
-        "qwen/qwen3-vl-embedding-8b",
-        "vl-embedding",
-        RESOLVED_VL_MODEL_NAME.lower().replace("_", "-"),
-    }:
+    if normalized in {"vl", "vl-image", "vl-embedding"}:
         return "vl", VL_MODEL_DIR, RESOLVED_VL_MODEL_NAME
-    if normalized in {
-        "bge-m3",
-        "bge_m3",
-        "baai/bge-m3",
-        "baai-bge-m3",
-    }:
-        return "bge-m3", BGE_M3_MODEL_DIR, "BAAI/bge-m3"
-    raise HTTPException(status_code=400, detail=f"unknown embedding model selector: {model_name}")
+
+    # Only movable aliases above follow a default to a different checkpoint.
+    exact_models = (
+        ("qwen-text", "Qwen/Qwen3-Embedding-8B", DATA_ROOT / "models/Qwen3-Embedding-8B",
+         TEXT_MODEL_DIR, RESOLVED_TEXT_MODEL_NAME),
+        ("vl", "Qwen/Qwen3-VL-Embedding-8B", DATA_ROOT / "models/Qwen3-VL-Embedding-8B",
+         VL_MODEL_DIR, RESOLVED_VL_MODEL_NAME),
+        ("bge-m3", "BAAI/bge-m3", BGE_M3_MODEL_DIR, TEXT_MODEL_DIR, RESOLVED_TEXT_MODEL_NAME),
+    )
+    for key, canonical, default_path, configured_path, configured_name in exact_models:
+        short_name = canonical.split("/")[-1].lower()
+        selectors = {canonical.lower(), short_name}
+        if key == "bge-m3":
+            selectors.add("baai-bge-m3")
+        if normalized in selectors:
+            path = configured_path if configured_name.lower() in selectors else default_path
+            if not path.is_dir():
+                raise HTTPException(status_code=503, detail=f"embedding model is not installed: {canonical}")
+            return key, path, canonical
+    for key, path, name in (("text", TEXT_MODEL_DIR, RESOLVED_TEXT_MODEL_NAME),
+                            ("vl", VL_MODEL_DIR, RESOLVED_VL_MODEL_NAME)):
+        if normalized == name.lower().replace("_", "-") and path.is_dir():
+            return key, path, name
+    return None
 
 
 def _to_python_vectors(vectors: Any) -> list[list[float]]:
@@ -963,10 +1081,10 @@ def run_paddleocr(path: Path, lang: str) -> dict[str, Any]:
     }
 
 
-def run_with_guard(
+async def run_with_guard(
     operation: str,
     model: str,
-    caller: str,
+    http_request: Request | None,
     input_chars: int,
     batch_size: int,
     candidate_count: int,
@@ -974,7 +1092,11 @@ def run_with_guard(
     *,
     metadata: dict[str, Any] | None = None,
 ) -> Any:
-    labels = {"operation": operation, "model": model, "caller": caller}
+    caller = caller_from(http_request)
+    labels = {"operation": operation, "model": model, "caller": metric_caller(caller)}
+    workload = "batch" if is_batch_embedding_request(http_request) else "interactive"
+    if http_request is not None and http_request.scope.get("path") == "/warmup":
+        workload = "warmup"
     request_metadata = {
         "model": model,
         "caller": caller,
@@ -983,41 +1105,79 @@ def run_with_guard(
         "candidate_count": candidate_count,
     }
     request_metadata.update(metadata or {})
-    started = time.time()
-    try:
-        with guardrails[operation].slot(request_metadata) as wait_seconds:
-            metrics.observe("local_inference_queue_wait_seconds", wait_seconds, labels)
-            result = fn()
-        metrics.inc("local_inference_requests_total", {**labels, "status": "ok"})
-        return result
-    except HTTPException as exc:
-        metrics.inc("local_inference_requests_total", {**labels, "status": str(exc.status_code)})
-        raise
-    except Exception:
-        metrics.inc("local_inference_requests_total", {**labels, "status": "error"})
-        raise
-    finally:
-        elapsed = time.time() - started
-        metrics.observe("local_inference_request_duration_seconds", elapsed, labels)
+    started = time.monotonic()
+    guard = guardrails[operation]
+
+    def finish(status: str) -> None:
+        metrics.inc("local_inference_requests_total", {**labels, "status": status})
+        metrics.observe("local_inference_request_duration_seconds", time.monotonic() - started, labels)
         metrics.observe("local_inference_input_chars", input_chars, labels)
         metrics.observe("local_inference_batch_size", batch_size, labels)
+        if "input_count" in request_metadata:
+            metrics.observe("local_inference_input_count", request_metadata["input_count"], labels)
         if candidate_count:
             metrics.observe("local_inference_rerank_candidates", candidate_count, labels)
-        if batch_size > 32 or input_chars > 32000 or operation in {"batch_embed", "vl"}:
-            trim_process_memory()
+
+    try:
+        request_id = await guard.acquire(request_metadata, http_request)
+    except HTTPException as exc:
+        finish(str(exc.status_code))
+        raise
+    except asyncio.CancelledError:
+        finish("499")
+        raise
+    finally:
+        wait_seconds = time.monotonic() - started
+        metrics.observe_latency("local_inference_admission_wait_seconds", wait_seconds, operation, workload)
+    metrics.observe("local_inference_queue_wait_seconds", wait_seconds, labels)
+
+    def execute():
+        executing = time.monotonic()
+        status = "error"
+        try:
+            result = fn()
+            status = "ok"
+            return result
+        except HTTPException as exc:
+            status = str(exc.status_code)
+            raise
+        finally:
+            metrics.observe_latency("local_inference_execution_seconds", time.monotonic() - executing, operation, workload)
+            finish(status)
+            if batch_size > 32 or input_chars > 32000 or operation in {"batch_embed", "vl"}:
+                trim_process_memory()
+
+    try:
+        job = asyncio.get_running_loop().run_in_executor(guard.executor, copy_context().run, execute)
+    except Exception:
+        guard.release(request_id)
+        finish("error")
+        raise
+
+    def completed(future: asyncio.Future) -> None:
+        guard.release(request_id)
+        # A disconnected requester might no longer be awaiting the exception.
+        if not future.cancelled():
+            future.exception()
+
+    job.add_done_callback(completed)
+    return await asyncio.shield(job)
 
 
 @app.get("/healthz")
 async def healthz() -> dict[str, Any]:
-    # Synchronous inference can occupy all of Starlette's AnyIO worker slots.
-    # Run diagnostics on asyncio's bounded default executor.
+    # Reading package metadata and taking a snapshot can block. Model execution
+    # uses separate lane executors, leaving the default executor for diagnostics.
     return await asyncio.to_thread(health_snapshot)
 
 
 def health_snapshot() -> dict[str, Any]:
+    chat_default = chat_model_target(None)
     return {
         "ok": True,
+        "disabled_chat_model_dirs": sorted({path.name for path in DISABLED_CHAT_MODEL_DIRS}),
         "device": DEVICE,
+        "release": os.environ.get("LOCAL_INFERENCE_RELEASE", "development"),
         "torch_threads": torch.get_num_threads(),
         "cpu_thread_guard": CPU_THREAD_GUARD,
         "model_paths": {
@@ -1025,7 +1185,7 @@ def health_snapshot() -> dict[str, Any]:
             "bge_m3": str(BGE_M3_MODEL_DIR),
             "reranker": str(RERANKER_MODEL_DIR),
             "vl": str(VL_MODEL_DIR),
-            "vl_generative": str(VL_GENERATIVE_MODEL_DIR),
+            "vl_generative": str(chat_default[0]) if chat_default else None,
             "recaptcha_classifier": str(RECAPTCHA_MODEL_PATH),
             "paddleocr_home": str(PADDLEOCR_HOME),
             "paddle_pdx_cache_home": str(PADDLE_PDX_CACHE_HOME),
@@ -1035,7 +1195,7 @@ def health_snapshot() -> dict[str, Any]:
             "bge_m3": BGE_M3_MODEL_DIR.exists(),
             "reranker": RERANKER_MODEL_DIR.exists(),
             "vl": VL_MODEL_DIR.exists(),
-            "vl_generative": VL_GENERATIVE_MODEL_DIR.exists(),
+            "vl_generative": bool(chat_default and chat_default[0].exists()),
             "recaptcha_classifier": RECAPTCHA_MODEL_PATH.exists(),
             "paddleocr_home": PADDLEOCR_HOME.exists(),
             "paddle_pdx_cache_home": PADDLE_PDX_CACHE_HOME.exists(),
@@ -1048,38 +1208,27 @@ def health_snapshot() -> dict[str, Any]:
 
 
 @app.post("/warmup")
-def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
+async def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
     warmed = []
     for name in request.models:
         selector = name.lower().replace("_", "-")
-        if selector in {"text", "embedding", "text-embedding", RESOLVED_TEXT_MODEL_NAME.lower().replace("_", "-")}:
-            def do_text():
-                model = registry.get_sentence_transformer("text", TEXT_MODEL_DIR)
+        if (target := embedding_target_if_known(name)) is not None:
+            model_key, path, served_name = target
+
+            def do_embedding():
+                model = registry.get_sentence_transformer(model_key, path)
                 model.encode(["local inference warmup"], batch_size=1, normalize_embeddings=True)
 
-            run_with_guard("embed", RESOLVED_TEXT_MODEL_NAME, caller_from(http_request), 16, 1, 0, do_text)
-            warmed.append("text")
+            await run_with_guard("vl" if model_key == "vl" else "embed", served_name, http_request,
+                                 16, 1, 0, do_embedding)
+            warmed.append(model_key)
         elif selector in {"reranker", "rank", "rerank", RESOLVED_RERANKER_MODEL_NAME.lower().replace("_", "-")}:
             def do_rerank():
                 model = registry.get_cross_encoder()
                 model.predict([("local inference query", "local inference document")])
 
-            run_with_guard("rerank", RESOLVED_RERANKER_MODEL_NAME, caller_from(http_request), 33, 1, 1, do_rerank)
+            await run_with_guard("rerank", RESOLVED_RERANKER_MODEL_NAME, http_request, 33, 1, 1, do_rerank)
             warmed.append("reranker")
-        elif selector in {"vl", "vl-image", "vl-embedding", RESOLVED_VL_MODEL_NAME.lower().replace("_", "-")}:
-            def do_vl():
-                model = registry.get_sentence_transformer("vl", VL_MODEL_DIR)
-                model.encode(["local inference visual warmup"], batch_size=1, normalize_embeddings=True)
-
-            run_with_guard("vl", RESOLVED_VL_MODEL_NAME, caller_from(http_request), 24, 1, 0, do_vl)
-            warmed.append("vl")
-        elif selector in {"bge-m3", "bge_m3", "baai-bge-m3"}:
-            def do_bge_m3():
-                model = registry.get_sentence_transformer("bge-m3", BGE_M3_MODEL_DIR)
-                model.encode(["local inference warmup"], batch_size=1, normalize_embeddings=True)
-
-            run_with_guard("embed", "BAAI/bge-m3", caller_from(http_request), 16, 1, 0, do_bge_m3)
-            warmed.append("bge-m3")
         elif (chat_target := chat_model_target(name)) is not None:
             def do_chat():
                 model, processor = registry.get_vl_generative(*chat_target)
@@ -1098,7 +1247,7 @@ def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
                     out = model.generate(**inputs, max_new_tokens=4, do_sample=False)
                 processor.batch_decode(out, skip_special_tokens=True)
 
-            run_with_guard("chat", chat_target[1], caller_from(http_request), 48, 1, 0, do_chat)
+            await run_with_guard("chat", chat_target[1], http_request, 48, 1, 0, do_chat)
             warmed.append("chat")
         elif selector in {"recaptcha", "recaptcha-classifier", "yolo", RESOLVED_RECAPTCHA_MODEL_NAME.lower().replace("_", "-")}:
             def do_recaptcha():
@@ -1111,7 +1260,7 @@ def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
                 Image.new("RGB", (64, 64), "gray").save(probe)
                 model(probe, verbose=False)
 
-            run_with_guard("recaptcha", RESOLVED_RECAPTCHA_MODEL_NAME, caller_from(http_request), 8, 1, 0, do_recaptcha)
+            await run_with_guard("recaptcha", RESOLVED_RECAPTCHA_MODEL_NAME, http_request, 8, 1, 0, do_recaptcha)
             warmed.append("recaptcha")
         elif selector in {"ocr", "ddddocr"}:
             def do_ocr():
@@ -1126,7 +1275,7 @@ def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
                 img.save(probe)
                 bundle["ocr"].classification(open(probe, "rb").read())
 
-            run_with_guard("ocr", "ddddocr", caller_from(http_request), 8, 1, 0, do_ocr)
+            await run_with_guard("ocr", "ddddocr", http_request, 8, 1, 0, do_ocr)
             warmed.append("ocr")
         elif selector in {"slide", "slide-gap", "slider"}:
             def do_slide():
@@ -1135,7 +1284,7 @@ def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
                 # images to be meaningful, so warmup only confirms it loaded.
                 _ = bundle["slide"]
 
-            run_with_guard("slide", "ddddocr-slide", caller_from(http_request), 8, 1, 0, do_slide)
+            await run_with_guard("slide", "ddddocr-slide", http_request, 8, 1, 0, do_slide)
             warmed.append("slide")
         elif selector in {"paddleocr", "media-ocr", "layout-ocr"}:
             def do_paddleocr():
@@ -1156,7 +1305,7 @@ def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
                 if "TESTALPHA123" not in normalized:
                     raise RuntimeError(f"PaddleOCR warmup self-test failed: {result['text'][:200]!r}")
 
-            run_with_guard("paddleocr", "paddleocr", caller_from(http_request), 16, 1, 0, do_paddleocr)
+            await run_with_guard("paddleocr", "paddleocr", http_request, 16, 1, 0, do_paddleocr)
             warmed.append("paddleocr")
         else:
             raise HTTPException(status_code=400, detail=f"unknown warmup model: {name}")
@@ -1164,7 +1313,7 @@ def warmup(request: WarmupRequest, http_request: Request) -> dict[str, Any]:
 
 
 @app.post("/embed")
-def embed(request: EmbeddingRequest, http_request: Request) -> dict[str, Any]:
+async def embed(request: EmbeddingRequest, http_request: Request) -> dict[str, Any]:
     if not request.inputs:
         raise HTTPException(status_code=400, detail="inputs must not be empty")
     validate_embedding_inputs(request.inputs)
@@ -1199,18 +1348,22 @@ def embed(request: EmbeddingRequest, http_request: Request) -> dict[str, Any]:
             vectors = model.encode(request.inputs, **kwargs)
         elapsed_ms = round((time.time() - started) * 1000, 2)
         py_vectors = _to_python_vectors(vectors)
+        width = len(py_vectors[0]) if py_vectors else 0
+        contract = embedding_contract(registry.embedding_artifact(model_path), width, request.normalize,
+                                      request.prompt, request.prompt_name)
         return {
+            "embedding_contract": contract,
             "model": served_name,
-            "dimension": len(py_vectors[0]) if py_vectors else 0,
+            "dimension": width,
             "count": len(py_vectors),
             "elapsed_ms": elapsed_ms,
             "data": [{"index": idx, "embedding": vector} for idx, vector in enumerate(py_vectors)],
         }
 
-    return run_with_guard(
+    return await run_with_guard(
         operation,
         served_name,
-        caller_from(http_request),
+        http_request,
         input_chars,
         batch_size,
         0,
@@ -1220,12 +1373,13 @@ def embed(request: EmbeddingRequest, http_request: Request) -> dict[str, Any]:
 
 
 @app.post("/v1/embeddings")
-def openai_embeddings(request: OpenAIEmbeddingRequest, http_request: Request) -> dict[str, Any]:
+async def openai_embeddings(request: OpenAIEmbeddingRequest, http_request: Request) -> dict[str, Any]:
     inputs = _as_list(request.input)
-    response = embed(EmbeddingRequest(inputs=inputs, model=request.model or "text"), http_request)
+    response = await embed(EmbeddingRequest(inputs=inputs, model=request.model or "text"), http_request)
     return {
         "object": "list",
         "model": response["model"],
+        "embedding_contract": response["embedding_contract"],
         "data": [
             {"object": "embedding", "index": item["index"], "embedding": item["embedding"]}
             for item in response["data"]
@@ -1235,7 +1389,7 @@ def openai_embeddings(request: OpenAIEmbeddingRequest, http_request: Request) ->
 
 
 @app.post("/v1/chat/completions")
-def openai_chat_completions(request: ChatCompletionRequest, http_request: Request) -> dict[str, Any]:
+async def openai_chat_completions(request: ChatCompletionRequest, http_request: Request) -> dict[str, Any]:
     if not request.messages:
         raise HTTPException(status_code=400, detail="messages must not be empty")
     messages_text = sum(len(json_dumps_compact(m)) for m in request.messages)
@@ -1246,6 +1400,8 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
         )
     target = chat_model_target(request.model)
     if target is None:
+        if not request.model:
+            raise HTTPException(status_code=400, detail="No default chat model is configured; select a model.")
         raise HTTPException(status_code=400, detail=f"unknown chat model: {request.model}")
     # The only source of image bytes is image_path. Do not pass client-supplied
     # media references to a multimodal handler that can fetch URLs.
@@ -1364,11 +1520,10 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
             },
         }
 
-    caller = caller_from(http_request)
-    return run_with_guard(
+    return await run_with_guard(
         "chat",
         target[1],
-        caller,
+        http_request,
         messages_text,
         1,
         0,
@@ -1377,7 +1532,7 @@ def openai_chat_completions(request: ChatCompletionRequest, http_request: Reques
 
 
 @app.post("/classify_recaptcha")
-def classify_recaptcha(request: ClassifyRecaptchaRequest, http_request: Request) -> dict[str, Any]:
+async def classify_recaptcha(request: ClassifyRecaptchaRequest, http_request: Request) -> dict[str, Any]:
     if not request.image_paths:
         raise HTTPException(status_code=400, detail="image_paths must not be empty")
     for path in request.image_paths:
@@ -1424,11 +1579,10 @@ def classify_recaptcha(request: ClassifyRecaptchaRequest, http_request: Request)
             "matching_indexes": [t["index"] for t in tiles if t["is_match"]],
         }
 
-    caller = caller_from(http_request)
-    return run_with_guard(
+    return await run_with_guard(
         "recaptcha",
         RESOLVED_RECAPTCHA_MODEL_NAME,
-        caller,
+        http_request,
         len(request.image_paths) * 32,
         len(request.image_paths),
         0,
@@ -1437,7 +1591,7 @@ def classify_recaptcha(request: ClassifyRecaptchaRequest, http_request: Request)
 
 
 @app.post("/ocr")
-def ocr(request: OcrRequest, http_request: Request) -> dict[str, Any]:
+async def ocr(request: OcrRequest, http_request: Request) -> dict[str, Any]:
     p = Path(request.image_path)
     if not p.is_absolute():
         raise HTTPException(status_code=400, detail="image_path must be an absolute server-side path")
@@ -1454,10 +1608,10 @@ def ocr(request: OcrRequest, http_request: Request) -> dict[str, Any]:
         elapsed_ms = round((time.time() - started) * 1000, 2)
         return {"model": "ddddocr", "text": text, "elapsed_ms": elapsed_ms}
 
-    return run_with_guard(
+    return await run_with_guard(
         "ocr",
         "ddddocr",
-        caller_from(http_request),
+        http_request,
         32,
         1,
         0,
@@ -1466,7 +1620,7 @@ def ocr(request: OcrRequest, http_request: Request) -> dict[str, Any]:
 
 
 @app.post("/media/ocr")
-def media_ocr(request: PaddleOcrRequest, http_request: Request) -> dict[str, Any]:
+async def media_ocr(request: PaddleOcrRequest, http_request: Request) -> dict[str, Any]:
     p = Path(request.image_path)
     if not p.is_absolute():
         raise HTTPException(status_code=400, detail="image_path must be an absolute server-side path")
@@ -1477,10 +1631,10 @@ def media_ocr(request: PaddleOcrRequest, http_request: Request) -> dict[str, Any
     def run_media_ocr() -> dict[str, Any]:
         return run_paddleocr(p, lang)
 
-    return run_with_guard(
+    return await run_with_guard(
         "paddleocr",
         "paddleocr",
-        caller_from(http_request),
+        http_request,
         32,
         1,
         0,
@@ -1489,7 +1643,7 @@ def media_ocr(request: PaddleOcrRequest, http_request: Request) -> dict[str, Any
 
 
 @app.post("/slide_gap")
-def slide_gap(request: SlideGapRequest, http_request: Request) -> dict[str, Any]:
+async def slide_gap(request: SlideGapRequest, http_request: Request) -> dict[str, Any]:
     for label, path in (("bg_path", request.bg_path), ("slider_path", request.slider_path)):
         p = Path(path)
         if not p.is_absolute():
@@ -1519,10 +1673,10 @@ def slide_gap(request: SlideGapRequest, http_request: Request) -> dict[str, Any]
             "elapsed_ms": elapsed_ms,
         }
 
-    return run_with_guard(
+    return await run_with_guard(
         "slide",
         "ddddocr-slide",
-        caller_from(http_request),
+        http_request,
         32,
         1,
         0,
@@ -1531,7 +1685,7 @@ def slide_gap(request: SlideGapRequest, http_request: Request) -> dict[str, Any]
 
 
 @app.post("/rerank")
-def rerank(request: RerankRequest, http_request: Request) -> dict[str, Any]:
+async def rerank(request: RerankRequest, http_request: Request) -> dict[str, Any]:
     if not request.query:
         raise HTTPException(status_code=400, detail="query must not be empty")
     if not request.documents:
@@ -1541,7 +1695,7 @@ def rerank(request: RerankRequest, http_request: Request) -> dict[str, Any]:
     try:
         validate_rerank_request(request)
     except HTTPException as exc:
-        labels = {"operation": "rerank", "model": RESOLVED_RERANKER_MODEL_NAME, "caller": caller}
+        labels = {"operation": "rerank", "model": RESOLVED_RERANKER_MODEL_NAME, "caller": metric_caller(caller)}
         metrics.inc("local_inference_requests_total", {**labels, "status": str(exc.status_code)})
         metrics.observe("local_inference_request_duration_seconds", 0.0, labels)
         metrics.observe("local_inference_input_chars", input_chars, labels)
@@ -1570,10 +1724,10 @@ def rerank(request: RerankRequest, http_request: Request) -> dict[str, Any]:
         )
         return {"model": RESOLVED_RERANKER_MODEL_NAME, "elapsed_ms": elapsed_ms, "results": ranked}
 
-    return run_with_guard(
+    return await run_with_guard(
         "rerank",
         RESOLVED_RERANKER_MODEL_NAME,
-        caller,
+        http_request,
         input_chars,
         len(request.documents),
         len(request.documents),

@@ -1,0 +1,23 @@
+{
+  "llama_build": "8af68d486",
+  "general": {
+    "python": "3.12.13",
+    "packages": {
+      "torch": "2.8.0+cpu", "torchvision": "0.23.0+cpu", "sentence-transformers": "5.6.0",
+      "transformers": "5.12.1", "tokenizers": "0.22.2", "llama-cpp-python": "0.3.34",
+      "paddleocr": "3.7.0", "paddlepaddle": "3.3.1", "onnxruntime": "1.27.0",
+      "fastapi": "0.137.1", "uvicorn": "0.49.0", "anyio": "4.14.2"
+    }
+  },
+  "decision": {
+    "python": "3.12.13",
+    "packages": {
+      "hindsight-decision": "0.6.0", "torch": "2.15.0+cpu", "sentence-transformers": "5.7.0",
+      "transformers": "5.23.0", "tokenizers": "0.23.3", "fastapi": "0.163.1", "uvicorn": "0.54.0"
+    }
+  },
+  "adapter": {
+    "python": "3.11.15",
+    "packages": {"uvicorn": "0.38.0", "fastapi": "0.136.3", "httpx": "0.28.1", "aiohttp": "3.14.5", "numpy": "2.3.4"}
+  }
+}
